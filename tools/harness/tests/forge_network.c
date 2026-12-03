@@ -1,8 +1,8 @@
 /*
 FORGE_NETWORK.C (test)
 
-Tests distributed Forge wire message definitions (108/109) and packet helpers
-from network_distributed.h and port/linux/game/forge_network.c.
+Tests distributed Forge wire definitions (108/109), packet helpers,
+Phased client flags, edit permission gating, and per-machine rate limits.
 */
 
 #include "harness.h"
@@ -52,6 +52,63 @@ int main(int argc, char **argv)
 		uint32_t a = forge_catalog_entry_hash('weap', "weapons/assault rifle/Assault Rifle");
 		uint32_t b = forge_catalog_entry_hash('weap', "WEAPONS\\assault rifle\\assault rifle");
 		CHECK(a != 0u && a == b, "network catalog hash must normalize slashes and ASCII case");
+	}
+	else CASE("phased_sync")
+	{
+		unsigned long flags = 0UL;
+		forge_net_apply_linked_physics_flags(&flags, _forge_physics_phased, 0);
+		CHECK((flags & (1UL << _object_no_collisions_bit)) != 0UL,
+			"Phased client link must set no_collisions");
+		CHECK((flags & (1UL << _object_forge_phased_bit)) != 0UL,
+			"Phased client link must set forge_phased_bit");
+		forge_net_apply_linked_physics_flags(&flags, _forge_physics_fixed, 0);
+		CHECK((flags & (1UL << _object_no_collisions_bit)) == 0UL &&
+			(flags & (1UL << _object_forge_phased_bit)) == 0UL,
+			"Switching away from Phased clears both bits");
+	}
+	else CASE("edit_permissions")
+	{
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_ALL_PLAYERS, "!FS:1234:0:0:0:0:0:0:0") == 1, "all-players allows !FS:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_ALL_PLAYERS, "!FW") == 1, "all-players allows !FW");
+
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FT:0:1:0:0:0:0:0") == 1, "host-only still allows !FT:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FQ") == 1, "host-only still allows !FQ");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FS:1:0:0:0:0:0:0:0") == 0, "host-only blocks !FS:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FM:0:-1:0:0:0:0:0:0") == 0, "host-only blocks !FM:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FD:0:-1") == 0, "host-only blocks !FD:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FP:0:0:0:0:0:0") == 0, "host-only blocks !FP:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FXA:0:123:0:0:0") == 0, "host-only blocks !FXA:");
+		CHECK(forge_net_client_edit_allowed(FORGE_PERM_HOST_ONLY, "!FW") == 0, "host-only blocks !FW");
+	}
+	else CASE("rate_limits")
+	{
+		struct forge_machine_rate_bucket b;
+		int i;
+		memset(&b, 0, sizeof(b));
+
+		CHECK(forge_net_packet_rate_kind("!FT:0:1:0:0:0:0:0") == -1, "!FT: exempt from rate limit");
+		CHECK(forge_net_packet_rate_kind("!FM:0:0:0:0:0:0:0:0") == FORGE_RATE_TRANSFORM, "!FM: class");
+		CHECK(forge_net_packet_rate_kind("!FS:1:0:0:0:0:0:0:0") == FORGE_RATE_MUTATION, "!FS: class");
+		CHECK(forge_net_packet_rate_kind("!FQ") == FORGE_RATE_SYNC_REQ, "!FQ class");
+		CHECK(forge_net_packet_rate_kind("!FW") == FORGE_RATE_SAVE_REQ, "!FW class");
+
+		for (i = 0; i < 45; i++)
+			CHECK(forge_net_rate_limit_allow(&b, 1000u, FORGE_RATE_TRANSFORM) == 1, "transform burst 45 allowed");
+		CHECK(forge_net_rate_limit_allow(&b, 1000u, FORGE_RATE_TRANSFORM) == 0, "46th transform rejected");
+		CHECK(forge_net_rate_limit_allow(&b, 1100u, FORGE_RATE_TRANSFORM) == 1, "transform refills after 100ms");
+
+		for (i = 0; i < 20; i++)
+			CHECK(forge_net_rate_limit_allow(&b, 1000u, FORGE_RATE_MUTATION) == 1, "mutation burst 20 allowed");
+		CHECK(forge_net_rate_limit_allow(&b, 1000u, FORGE_RATE_MUTATION) == 0, "21st mutation rejected");
+		CHECK(forge_net_rate_limit_allow(&b, 1200u, FORGE_RATE_MUTATION) == 1, "mutation refills after 200ms");
+
+		CHECK(forge_net_rate_limit_allow(&b, 2000u, FORGE_RATE_SYNC_REQ) == 1, "first !FQ allowed");
+		CHECK(forge_net_rate_limit_allow(&b, 3500u, FORGE_RATE_SYNC_REQ) == 0, "!FQ cooldown blocks at 1.5s");
+		CHECK(forge_net_rate_limit_allow(&b, 4100u, FORGE_RATE_SYNC_REQ) == 1, "!FQ allowed after 2.1s");
+
+		CHECK(forge_net_rate_limit_allow(&b, 5000u, FORGE_RATE_SAVE_REQ) == 1, "first !FW allowed");
+		CHECK(forge_net_rate_limit_allow(&b, 20000u, FORGE_RATE_SAVE_REQ) == 0, "!FW cooldown blocks at 15s");
+		CHECK(forge_net_rate_limit_allow(&b, 36000u, FORGE_RATE_SAVE_REQ) == 1, "!FW allowed after 31s");
 	}
 	return 0;
 }

@@ -87,7 +87,7 @@ back for good.
 enum
 {
 	LISTING_FORMAT = 1,
-	FORGE_LOBBY_NETWORK_VERSION = 0x4635,
+	FORGE_LOBBY_NETWORK_VERSION = 0x4636,
 	FORGE_LOBBY_GAME_KIND = 0x46,
 	_listing_open = 1,
 	_listing_in_progress = 2,

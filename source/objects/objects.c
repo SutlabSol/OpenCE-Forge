@@ -4167,6 +4167,9 @@ long object_new_from_scenario(
 
 			if (definition_index!=NONE)
 			{
+				/* port: suppress stock scenario objects deleted or cleared by a Forge sidecar */
+				if (forge_should_skip_scenario_object(scenario_object, palette))
+					return NONE;
 				object_placement_data_new(&placement_data, definition_index, NONE);
 				placement_data.position = scenario_object->position;
 				vectors3d_from_euler_angles3d(

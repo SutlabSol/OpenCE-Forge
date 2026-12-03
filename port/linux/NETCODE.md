@@ -518,7 +518,7 @@ client's reliable stream) and 109 (`_distributed_message_forge_down`, host
 to client over its reliable stream) carry Forge synchronization payloads
 (`struct distributed_forge_message`, 68 bytes) cleanly without touching
 the chat channel (`port/linux/game/forge_network.c`). Note that Forge
-sessions use protocol version `FORGE_NETWORK_VERSION` (`0x4635`) so
+sessions use protocol version `FORGE_NETWORK_VERSION` (`0x4636`) so
 Forge lobbies isolate cleanly from standard sessions.
 
 `port/linux/network_format.txt` records the wire format of the current

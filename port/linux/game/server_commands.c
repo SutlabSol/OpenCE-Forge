@@ -45,6 +45,8 @@ password's command is never logged nor answered with the password.
 
 void platform_log(char const *format, ...);
 void platform_translate_path(char const *xbox_path, char *host_path, unsigned long host_path_size);
+int forge_server_get_edit_permission(void);
+void forge_server_set_edit_permission(int perm);
 
 #if HALO_SERVER_BUILD
 
@@ -2060,8 +2062,34 @@ static boolean command_stop(char const *line, long count, char **words)
 	return TRUE;
 }
 
+static boolean command_forge_perm(char const *line, long count, char **words)
+{
+	(void)line;
+	if (count < 2)
+	{
+		say("sv_forge_perm: %s (all|host)",
+			forge_server_get_edit_permission() ? "host" : "all");
+		return TRUE;
+	}
+	if (!csstrcasecmp(words[1], "all") || !strcmp(words[1], "0"))
+	{
+		forge_server_set_edit_permission(0);
+		say("sv_forge_perm: all players may edit objects in Forge");
+		return TRUE;
+	}
+	if (!csstrcasecmp(words[1], "host") || !strcmp(words[1], "1"))
+	{
+		forge_server_set_edit_permission(1);
+		say("sv_forge_perm: host-only Forge editing enabled");
+		return TRUE;
+	}
+	say("%s: all or host", words[0]);
+	return FALSE;
+}
+
 static struct server_command const server_command_table[] =
 {
+	{ "sv_forge_perm", NULL, _server_role_admin, "[all|host]", "who may edit objects in Forge", command_forge_perm },
 	{ "help", NULL, _server_role_viewer, "[command]", "the commands, or one's use", command_help },
 	{ "sv_status", NULL, _server_role_viewer, "[--json]", "the server and its game", command_status },
 	{ "sv_players", NULL, _server_role_viewer, "[--json]", "the players", command_players },
