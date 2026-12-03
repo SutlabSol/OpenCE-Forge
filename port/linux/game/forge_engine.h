@@ -15,12 +15,12 @@ editor, runtime tag loader, and multiplayer synchronization.
 extern "C" {
 #endif
 
-/* ---------- Forge Release Version & Network Protocol Isolation (v2.14.0, 0x4635) */
+/* ---------- Forge Release Version & Network Protocol Isolation (v2.15.0) */
 
 #include "halo_port_limits.h"
 
-#define FORGE_VERSION_STRING "2.14.8"
-#define FORGE_NETWORK_VERSION 0x4635
+#define FORGE_VERSION_STRING "2.15.0"
+#define FORGE_NETWORK_VERSION 0x4636
 #define FORGE_GAME_KIND 0x46
 #ifndef HALO_PORT_NETWORK_VERSION_STOCK
 #define HALO_PORT_NETWORK_VERSION_STOCK HALO_PORT_NETWORK_VERSION
@@ -104,8 +104,8 @@ enum forge_ui_modal
 	_forge_modal_none = 0,
 	_forge_modal_spawn_palette,
 	_forge_modal_object_properties,
-
-	_forge_modal_save_copy_as
+	_forge_modal_save_copy_as,
+	_forge_modal_map_options
 };
 
 enum forge_palette_category
@@ -175,7 +175,8 @@ struct forge_live_instance
 	int16_t netgame_flag_type; /* Scenario netgame_flag type (6=tele_from, 7=tele_to, 8=hill, 2=oddball, 0=ctf) or -1 */
 	int16_t team_designator;   /* Reference/Channel ID or Team Index */
 	int16_t respawn_timer_sec; /* Respawn timer in seconds (0 = Default/Never) */
-	int16_t pad_respawn;
+	int16_t scenario_category; /* enum forge_scenario_block_category, -1 = unspecified */
+	int16_t scenario_block_index; /* -1 = unspecified */
 	long death_tick;           /* Engine game_time_get() tick when item picked up / vehicle destroyed, or -1 */
 	float orig_x, orig_y, orig_z; /* Original scenario position if is_default_scenario_object == 1 */
 	float x, y, z;
@@ -253,6 +254,21 @@ struct forge_runtime_state
 	int bind_gp[11];
 	float controller_look_sens;
 	float controller_fly_speed;
+
+	/* Precision Nudge & Editor Ergonomics (v2.15.0) */
+	int nudge_mode_active;
+	int nudge_step_index;       /* 0=0.01, 1=0.05, 2=0.10, 3=0.25 */
+	int nudge_rot_step_index;   /* 0=1 deg, 1=5 deg */
+	int nudge_use_camera_axes;  /* 0=World axes, 1=Camera-aligned axes */
+	int hold_to_delete_enabled; /* 0=instant, 1=hold ~0.5s */
+	float hold_to_delete_timer;
+	float grab_min_distance;    /* default 1.5f */
+	float grab_max_distance;    /* default 25.0f */
+	float grab_default_distance;/* default 4.5f */
+	int held_facing_mode;       /* 0=Keep World Rotation, 1=Follow Monitor Yaw */
+	int map_options_cursor;
+	int clear_stock_confirm_pending;
+	int edit_permission;        /* 0=all players, 1=host only */
 
 	/* Per-Player Multiplayer Monitor vs. Spartan State & Orientation */
 	uint8_t player_is_monitor[128];
@@ -336,6 +352,13 @@ void forge_set_pending_sidecar_leaf(char const *leaf);
 int forge_has_pending_or_active_sidecar(void);
 void forge_load_saved_map_state_if_present(char const *map_name);
 void forge_snap_to_scenario_placement_origin(uint32_t group_tag, char const *tag_path, float *io_x, float *io_y, float *io_z);
+int forge_validate_map_leaf(char const *leaf);
+uint32_t forge_crc32_skip_cr(void const *data, size_t len);
+int forge_sidecar_verify_checksum(char const *text_buf, size_t text_len);
+void forge_prespawn_load_for_map(char const *map_name);
+void forge_prespawn_reset(void);
+int forge_prespawn_should_skip_netgame_equipment(long equipment_block_index, void const *position);
+void forge_clear_all_stock_objects(void);
 void forge_set_status(char const *fmt, ...);
 void forge_draw_screen_rect(short x0, short y0, short x1, short y1, uint32_t argb);
 int forge_monitor_render_player_unit(long object_index, void const *lighting, unsigned long flags);
@@ -389,6 +412,14 @@ int forge_find_credits_tag_by_hash(uint32_t target_hash, uint32_t *out_group, ch
 
 /* ---------- Prototypes: forge_network.c */
 
+enum forge_edit_permission
+{
+	FORGE_PERM_ALL_PLAYERS = 0,
+	FORGE_PERM_HOST_ONLY = 1
+};
+
+int forge_server_get_edit_permission(void);
+void forge_server_set_edit_permission(int perm);
 void forge_network_reset_session(void);
 void forge_network_sync_tick(void);
 void forge_network_send_monitor_mode(int is_monitor, float x, float y, float z, float yaw, float pitch);

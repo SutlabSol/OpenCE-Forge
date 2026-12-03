@@ -89,6 +89,13 @@ static void *cache_files_tag_instances(long *count)
 	return g_mock_tags;
 }
 
+#ifndef DATUM_INDEX_TO_ABSOLUTE_INDEX
+#define DATUM_INDEX_TO_ABSOLUTE_INDEX(i) ((i) & 0xFFFF)
+#endif
+#ifndef TEST_FLAG
+#define TEST_FLAG(flags, bit) (((flags) & (1UL << (bit))) != 0)
+#endif
+
 #include "under_test.inc"
 
 int main(int argc, char **argv)
@@ -214,6 +221,53 @@ int main(int argc, char **argv)
 		CHECK(!forge_xbox_catalog_text_is_valid("# comment only\n"), "comment-only catalog invalid");
 		CHECK(!forge_xbox_catalog_text_is_valid(""), "empty string invalid");
 		CHECK(!forge_xbox_catalog_text_is_valid(NULL), "NULL invalid");
+	}
+	else CASE("donor_inst_offset")
+	{
+		uint32_t out_off = 0;
+		CHECK(forge_donor_inst_entry_offset(0x24u, 0, 0x100u, &out_off) && out_off == 0x24u,
+			"pc-style inst_off 0x24 idx 0");
+		CHECK(forge_donor_inst_entry_offset(0x28u, 3, 0x200u, &out_off) && out_off == (0x28u + 96u),
+			"xbox stag inst_off 0x28 idx 3");
+		CHECK(!forge_donor_inst_entry_offset(0x24u, -1, 0x200u, &out_off),
+			"negative abs_idx rejected");
+		CHECK(!forge_donor_inst_entry_offset(0x28u, 5, 0x28u + 5u * 32u + 16u, &out_off),
+			"out-of-bounds entry rejected");
+		CHECK(!forge_donor_inst_entry_offset(0x28u, 0x7FFFFFF0, 0x1000u, &out_off),
+			"overflow abs_idx rejected");
+	}
+	else CASE("donor_budget")
+	{
+		size_t used = 100u;
+		CHECK(forge_donor_budget_try_reserve(&used, 256u, 156u) && used == 256u,
+			"exact remaining cap reserve succeeds");
+		CHECK(!forge_donor_budget_try_reserve(&used, 256u, 1u) && used == 256u,
+			"over-budget reserve rejected without mutating used");
+		CHECK(!forge_donor_budget_try_reserve(&used, 256u, (size_t)-1) && used == 256u,
+			"size_t wraparound reserve rejected");
+		CHECK(!forge_donor_budget_try_reserve(NULL, 256u, 16u),
+			"NULL used pointer rejected");
+	}
+	else CASE("donor_tag_gate")
+	{
+		CHECK(!forge_is_dynamic_donor_tag_index(NONE, 100u, 1), "NONE rejected");
+		CHECK(!forge_is_dynamic_donor_tag_index(0xE1750064, 100u, 0), "no saved base rejected");
+		CHECK(!forge_is_dynamic_donor_tag_index(0xE1750064, 0u, 1), "zero base_count rejected");
+		CHECK(!forge_is_dynamic_donor_tag_index(0xE1740005, 100u, 1), "active map tag rejected");
+		CHECK(forge_is_dynamic_donor_tag_index(0xE1750064, 100u, 1), "dynamic donor tag accepted");
+	}
+	else CASE("flyable_lift")
+	{
+		CHECK(forge_flyable_lift_compute(0, 1.0f, 0u, 0.75f) == 0.75f,
+			"non-flyer returns stock_factor unchanged");
+		CHECK(forge_flyable_lift_compute(1, 0.01f, 0u, 0.65f) == 0.65f,
+			"unpowered donor flyer keeps stock_factor");
+		CHECK(forge_flyable_lift_compute(1, 1.0f, 1UL << 2, 0.75f) == 0.25f,
+			"descend flag returns 0.25f");
+		CHECK(forge_flyable_lift_compute(1, 1.0f, 1UL << 3, 0.75f) == 1.15f,
+			"climb flag boosted to 1.15f");
+		CHECK(forge_flyable_lift_compute(1, 1.0f, 0u, 0.75f) == 0.77f,
+			"neutral hover lifted slightly above 0.75f");
 	}
 	return 0;
 }
