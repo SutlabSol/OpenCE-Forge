@@ -9236,7 +9236,7 @@ static void game_engine_update_item_spawn(
 					continue;
 				}
 				/* port: skip netgame_equipment items deleted or relocated by a Forge sidecar */
-				if (forge_sidecar_should_skip_netgame_equipment_spawn(definition_index, &equipment->position))
+				if (forge_sidecar_should_skip_netgame_equipment_spawn(equipment_index, definition_index, &equipment->position))
 					continue;
 				object_placement_data_new(
 					&placement_data,

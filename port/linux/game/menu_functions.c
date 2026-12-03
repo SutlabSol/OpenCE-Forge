@@ -5652,6 +5652,7 @@ static short lobby_browser_valid_games(struct p2p_listing *games, short count)
 		short index;
 
 		if (games[read].network_version == 0x4635 ||
+			games[read].network_version == 0x4636 ||
 			(games[read].kind & ~0x80) == 0x46 ||
 			(games[read].gametype[0] && !_stricmp(games[read].gametype, "Forge")))
 		{

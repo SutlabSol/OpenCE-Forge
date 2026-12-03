@@ -22,7 +22,15 @@ boolean forge_sidecar_choose_multiplayer_map(
 void forge_sidecar_tick(
 	void);
 
+int forge_validate_map_leaf(
+	char const *leaf);
+
+int forge_sidecar_verify_checksum(
+	char const *text_buf,
+	size_t text_len);
+
 int forge_sidecar_should_skip_netgame_equipment_spawn(
+	long equipment_block_index,
 	long definition_index,
 	void const *position);
 
