@@ -1147,6 +1147,7 @@ void forge_runtime_on_map_unload(void)
 		}
 		g_forge.catalog_count = out_c;
 	}
+	forge_prespawn_reset();
 }
 
 static void build_hw_part_from_arrays(
@@ -1390,93 +1391,6 @@ uint32_t forge_get_base_map_tag_count(void)
 	return 0;
 }
 
-static int is_valid_cyborg_driver_seat_label(char const *label)
-{
-	if (!label || !label[0])
-		return 0;
-	if (_stricmp(label, "W-driver") == 0 ||
-		_stricmp(label, "G-driver") == 0 ||
-		_stricmp(label, "B-driver") == 0 ||
-		_stricmp(label, "S-driver") == 0 ||
-		_stricmp(label, "R-driver") == 0 ||
-		_stricmp(label, "scorpion-driver") == 0 ||
-		_stricmp(label, "CT-driver") == 0)
-		return 1;
-	return 0;
-}
-
-static void patch_vehicle_tag_for_player_driving(long vehi_tag_idx, char const *tag_path)
-{
-	struct unit_definition *ud;
-	int is_wraith = 0;
-
-	if (vehi_tag_idx == NONE)
-		return;
-
-	ud = (struct unit_definition *)tag_get('vehi', vehi_tag_idx);
-	if (ud)
-	{
-		if ((tag_path && (strstr(tag_path, "wraith") || strstr(tag_path, "Wraith"))) ||
-			(ud->object.collision_model.name && strstr(ud->object.collision_model.name, "wraith")))
-		{
-			is_wraith = 1;
-		}
-		ud->unit.flags |= FLAG(_unit_has_entrance_points_inside_bounding_sphere_bit);
-		if (ud->unit.seats.count > 0 && ud->unit.seats.address)
-		{
-			struct unit_seat *seat0 = (struct unit_seat *)ud->unit.seats.address;
-			seat0->flags &= ~FLAG(_unit_seat_invisible_bit);
-			seat0->flags |= FLAG(_unit_seat_driver_bit) |
-							FLAG(_unit_seat_third_person_camera_bit) |
-							FLAG(_unit_seat_third_person_on_enter_bit);
-			if (is_wraith)
-				seat0->flags |= FLAG(_unit_seat_gunner_bit);
-			if (!is_valid_cyborg_driver_seat_label(seat0->label))
-				snprintf(seat0->label, sizeof(seat0->label), "W-driver");
-		}
-		if (is_wraith && ud->object.collision_model.index != NONE)
-		{
-			uint8_t *cb = (uint8_t *)tag_get('coll', ud->object.collision_model.index);
-			if (cb)
-			{
-				int32_t m_cnt = *(int32_t const *)(cb + 0x220u);
-				uint8_t *m_ptr = *(uint8_t **)(cb + 0x224u);
-				int32_t r_cnt = *(int32_t const *)(cb + 0x22Cu);
-				uint8_t *r_ptr = *(uint8_t **)(cb + 0x230u);
-				int32_t k;
-
-				*(float *)(cb + 0x04u) = 0.0f; /* maximum_body_vitality = 0 (cannot take body damage) */
-				*(float *)(cb + 0x08u) = 0.0f; /* body_system_shock = 0 */
-				*(float *)(cb + 0x4Cu) = 0.0f; /* body_damaged_threshold = 0 */
-				*(int32_t *)(cb + 0x60u) = NONE; /* body_depleted_effect.index = NONE */
-				*(float *)(cb + 0x64u) = 0.0f; /* body_destroyed_threshold = 0 */
-				*(int32_t *)(cb + 0x74u) = NONE; /* body_destroyed_effect.index = NONE */
-				*(float *)(cb + 0x78u) = 0.0f; /* maximum_shield_vitality = 0 */
-
-				if (m_ptr && m_cnt > 0 && m_cnt <= 64)
-				{
-					for (k = 0; k < m_cnt; k++)
-					{
-						uint8_t *mp = m_ptr + (uint32_t)k * 0x48u;
-						*(float *)(mp + 0x2Cu) = 0.0f; /* shield_damage_multiplier */
-						*(float *)(mp + 0x3Cu) = 0.0f; /* body_damage_multiplier */
-					}
-				}
-				if (r_ptr && r_cnt > 0 && r_cnt <= 64)
-				{
-					for (k = 0; k < r_cnt; k++)
-					{
-						uint8_t *rp = r_ptr + (uint32_t)k * 0x54u;
-						*(uint32_t *)(rp + 0x20u) &= ~0x0Eu; /* clear forces_object_to_die / dies_when_object_dies / dies_in_water */
-						*(float *)(rp + 0x28u) = 0.0f; /* damage_threshold = 0 (cannot be destroyed) */
-						*(int32_t *)(rp + 0x50u) = NONE; /* destroyed_effect.index = NONE */
-					}
-				}
-			}
-		}
-	}
-}
-
 static void patch_forge_device_tag_runtime(long tag_idx, uint32_t grp, char const *tag_path)
 {
 	uint8_t *obuf;
@@ -1653,8 +1567,6 @@ static long find_native_or_mp_variant_tag(uint32_t group_tag, char const *tag_pa
 	idx = tag_loaded((long)group_tag, tag_path);
 	if (idx != NONE)
 	{
-		if (group_tag == 'vehi')
-			patch_vehicle_tag_for_player_driving(idx, tag_path);
 		patch_forge_device_tag_runtime(idx, group_tag, tag_path);
 		return idx;
 	}
@@ -1727,8 +1639,6 @@ static long forge_try_get_loaded_engine_tag(
 	{
 		if (!forge_validate_safe_object_tag(idx))
 			return NONE;
-		if (group_tag == 'vehi')
-			patch_vehicle_tag_for_player_driving(idx, tag_path);
 		return idx;
 	}
 	return NONE;
@@ -1775,6 +1685,560 @@ int forge_has_pending_or_active_sidecar(void)
 
 static int forge_write_sidecar_state_file(char const *leaf);
 
+int forge_validate_map_leaf(char const *leaf)
+{
+	static char const *const reserved_names[22] = {
+		"CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+	};
+	char stem[64];
+	size_t len;
+	size_t stem_len;
+	size_t i;
+
+	if (!leaf || !leaf[0])
+		return 0;
+	len = strlen(leaf);
+	if (len >= 64u)
+		return 0;
+	if (leaf[0] == ' ' || leaf[0] == '.' || leaf[len - 1u] == ' ' || leaf[len - 1u] == '.')
+		return 0;
+
+	for (i = 0; i < len; i++)
+	{
+		unsigned char c = (unsigned char)leaf[i];
+		if (c < 0x20u || c == 0x7Fu)
+			return 0;
+		if (c == '/' || c == '\\' || c == ':' || c == '*' ||
+			c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+		{
+			return 0;
+		}
+		if (c == '.' && i + 1u < len && leaf[i + 1u] == '.')
+			return 0;
+	}
+
+	stem_len = 0;
+	while (stem_len < len && leaf[stem_len] != '.' && stem_len < sizeof(stem) - 1u)
+	{
+		stem[stem_len] = leaf[stem_len];
+		stem_len++;
+	}
+	stem[stem_len] = '\0';
+	for (i = 0; i < sizeof(reserved_names) / sizeof(reserved_names[0]); i++)
+	{
+		if (_stricmp(stem, reserved_names[i]) == 0)
+			return 0;
+	}
+	return 1;
+}
+
+uint32_t forge_crc32_skip_cr(void const *data, size_t len)
+{
+	unsigned char const *bytes = (unsigned char const *)data;
+	uint32_t crc = 0xFFFFFFFFu;
+	size_t i;
+
+	if (!bytes || len == 0)
+		return 0u;
+	for (i = 0; i < len; i++)
+	{
+		unsigned char ch = bytes[i];
+		int bit;
+		if (ch == '\r')
+			continue;
+		crc ^= (uint32_t)ch;
+		for (bit = 0; bit < 8; bit++)
+		{
+			if (crc & 1u)
+				crc = (crc >> 1) ^ 0xEDB88320u;
+			else
+				crc >>= 1;
+		}
+	}
+	return crc ^ 0xFFFFFFFFu;
+}
+
+static int parse_hex_u32_exact8(char const *str, uint32_t *out_val)
+{
+	uint32_t v = 0;
+	int i;
+
+	if (!str || !out_val)
+		return 0;
+	while (*str == ' ' || *str == '\t')
+		str++;
+	for (i = 0; i < 8; i++)
+	{
+		unsigned char c = (unsigned char)str[i];
+		uint32_t nib;
+		if (c >= '0' && c <= '9')
+			nib = (uint32_t)(c - '0');
+		else if (c >= 'a' && c <= 'f')
+			nib = (uint32_t)(10 + (c - 'a'));
+		else if (c >= 'A' && c <= 'F')
+			nib = (uint32_t)(10 + (c - 'A'));
+		else
+			return 0;
+		v = (v << 4) | nib;
+	}
+	if (str[8] != '\0' && str[8] != ' ' && str[8] != '\t')
+		return 0;
+	*out_val = v;
+	return 1;
+}
+
+int forge_sidecar_verify_checksum(char const *text_buf, size_t text_len)
+{
+	char const *cur;
+	char const *end;
+	char const *state_start = NULL;
+	int has_checksum = 0;
+	uint32_t expected_crc = 0;
+
+	if (!text_buf || text_len == 0)
+		return 0;
+	cur = text_buf;
+	end = text_buf + text_len;
+
+	while (cur < end)
+	{
+		char const *line_start = cur;
+		size_t len = 0;
+		char line[256];
+
+		while (cur + len < end && cur[len] != '\r' && cur[len] != '\n')
+			len++;
+		cur += len;
+		while (cur < end && (*cur == '\r' || *cur == '\n'))
+			cur++;
+
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1u;
+		memcpy(line, line_start, len);
+		line[len] = '\0';
+
+		if (strcmp(line, "[ForgeState]") == 0)
+		{
+			state_start = line_start;
+			break;
+		}
+		if (strncmp(line, "Checksum=", 9) == 0)
+		{
+			if (!parse_hex_u32_exact8(line + 9, &expected_crc))
+				return 0;
+			has_checksum = 1;
+		}
+	}
+
+	if (!has_checksum)
+		return 1;
+	if (!state_start)
+		return 0;
+	return forge_crc32_skip_cr(state_start, (size_t)(end - state_start)) == expected_crc;
+}
+
+static int forge_is_finite_float(float v)
+{
+	uint32_t bits = 0;
+	memcpy(&bits, &v, sizeof(bits));
+	return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+static int forge_valid_coord(float v)
+{
+	return forge_is_finite_float(v) && v >= -50000.0f && v <= 50000.0f;
+}
+
+static int forge_valid_angle(float v)
+{
+	return forge_is_finite_float(v);
+}
+
+static int forge_clamp_int(int v, int lo, int hi)
+{
+	if (v < lo)
+		return lo;
+	if (v > hi)
+		return hi;
+	return v;
+}
+
+struct forge_prespawn_delete_rec
+{
+	int16_t scenario_category;
+	int16_t scenario_block_index;
+	float orig_x;
+	float orig_y;
+	float orig_z;
+	char tag_path[FORGE_TAG_PATH_MAX];
+};
+
+static int s_prespawn_active = 0;
+static int s_prespawn_clear_stock = 0;
+static struct forge_prespawn_delete_rec s_prespawn_deletes[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+static int s_prespawn_delete_count = 0;
+
+void forge_prespawn_reset(void)
+{
+	s_prespawn_active = 0;
+	s_prespawn_clear_stock = 0;
+	s_prespawn_delete_count = 0;
+}
+
+static char *forge_read_sidecar_file_buf(char const *leaf, char const *suffix, size_t *out_sz)
+{
+	char d_txt[180], txt_path[512];
+	FILE *f;
+	long sz;
+	char *buf;
+	size_t rd;
+
+	if (!forge_validate_map_leaf(leaf))
+		return NULL;
+	snprintf(d_txt, sizeof(d_txt), "d:\\custom_maps\\%s%s", leaf, suffix);
+	txt_path[0] = '\0';
+	platform_translate_path(d_txt, txt_path, sizeof(txt_path));
+	f = txt_path[0] ? fopen(txt_path, "rb") : NULL;
+	if (!f)
+	{
+		snprintf(txt_path, sizeof(txt_path), "custom_maps/%s%s", leaf, suffix);
+		f = fopen(txt_path, "rb");
+	}
+	if (!f)
+		return NULL;
+	if (fseek(f, 0, SEEK_END) != 0)
+	{
+		fclose(f);
+		return NULL;
+	}
+	sz = ftell(f);
+	if (sz <= 0 || sz >= 4 * 1024 * 1024)
+	{
+		fclose(f);
+		return NULL;
+	}
+	fseek(f, 0, SEEK_SET);
+	buf = (char *)malloc((size_t)sz + 1u);
+	if (!buf)
+	{
+		fclose(f);
+		return NULL;
+	}
+	rd = fread(buf, 1, (size_t)sz, f);
+	fclose(f);
+	buf[rd] = '\0';
+	if (out_sz)
+		*out_sz = rd;
+	return buf;
+}
+
+static char *forge_load_verified_sidecar_with_fallback(
+	char const *leaf,
+	size_t *out_sz,
+	int *out_used_prev)
+{
+	size_t sz = 0;
+	char *buf;
+
+	if (out_sz)
+		*out_sz = 0;
+	if (out_used_prev)
+		*out_used_prev = 0;
+	if (!forge_validate_map_leaf(leaf))
+		return NULL;
+
+	buf = forge_read_sidecar_file_buf(leaf, ".txt", &sz);
+	if (buf)
+	{
+		if (strstr(buf, "[ForgeState]") != NULL && forge_sidecar_verify_checksum(buf, sz))
+		{
+			if (out_sz)
+				*out_sz = sz;
+			return buf;
+		}
+		free(buf);
+
+		buf = forge_read_sidecar_file_buf(leaf, ".txt.prev", &sz);
+		if (buf)
+		{
+			if (strstr(buf, "[ForgeState]") != NULL && forge_sidecar_verify_checksum(buf, sz))
+			{
+				if (out_sz)
+					*out_sz = sz;
+				if (out_used_prev)
+					*out_used_prev = 1;
+				return buf;
+			}
+			free(buf);
+		}
+		return NULL;
+	}
+	return NULL;
+}
+
+static void forge_prespawn_parse_buffer(char const *text_buf)
+{
+	static struct
+	{
+		int deleted;
+		int16_t scen_cat;
+		int16_t scen_bidx;
+		float ox, oy, oz;
+		char tag_path[FORGE_TAG_PATH_MAX];
+	} s_recs[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+	int rec_cnt = 0;
+	int clear_stock = 0;
+	int in_forge_state = 0;
+	char const *cur = text_buf;
+	char line[512];
+	int i;
+
+	if (!text_buf)
+		return;
+	while (*cur)
+	{
+		size_t len = 0;
+		while (cur[len] && cur[len] != '\r' && cur[len] != '\n')
+			len++;
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1u;
+		memcpy(line, cur, len);
+		line[len] = '\0';
+		cur += len;
+		while (*cur == '\r' || *cur == '\n')
+			cur++;
+
+		if (strcmp(line, "[ForgeState]") == 0)
+		{
+			in_forge_state = 1;
+			continue;
+		}
+		if (strcmp(line, "ClearStockObjects=1") == 0)
+		{
+			clear_stock = 1;
+			continue;
+		}
+		if (!in_forge_state)
+			continue;
+
+		if (strncmp(line, "DEFAULT_EDIT|", 13) == 0)
+		{
+			unsigned int grp = 0;
+			int deleted = 0;
+			float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+			float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+			float nyaw = 0.0f, npitch = 0.0f, nroll = 0.0f;
+			char tpath[FORGE_TAG_PATH_MAX];
+			tpath[0] = '\0';
+			if (rec_cnt < FORGE_MAX_DEFAULT_OBJECT_EDITS &&
+				sscanf(line + 13, "%u|%d|%f|%f|%f|%f|%f|%f|%f|%f|%f|%255[^\r\n]",
+					&grp, &deleted, &ox, &oy, &oz, &nx, &ny, &nz, &nyaw, &npitch, &nroll, tpath) == 12 &&
+				forge_valid_coord(ox) && forge_valid_coord(oy) && forge_valid_coord(oz) &&
+				forge_valid_coord(nx) && forge_valid_coord(ny) && forge_valid_coord(nz) &&
+				forge_valid_angle(nyaw) && forge_valid_angle(npitch) && forge_valid_angle(nroll))
+			{
+				s_recs[rec_cnt].deleted = deleted ? 1 : 0;
+				s_recs[rec_cnt].scen_cat = FORGE_SCEN_CAT_NONE;
+				s_recs[rec_cnt].scen_bidx = -1;
+				s_recs[rec_cnt].ox = ox;
+				s_recs[rec_cnt].oy = oy;
+				s_recs[rec_cnt].oz = oz;
+				snprintf(s_recs[rec_cnt].tag_path, sizeof(s_recs[rec_cnt].tag_path), "%s", tpath);
+				rec_cnt++;
+			}
+		}
+		else if (strncmp(line, "DEFAULT_INDEX|", 14) == 0)
+		{
+			int didx = -1, cat = -1, bidx = -1;
+			if (sscanf(line + 14, "%d|%d|%d", &didx, &cat, &bidx) == 3 &&
+				didx >= 0 && didx < rec_cnt &&
+				cat >= 0 && cat <= FORGE_SCEN_CAT_LIGHT_FIXTURE &&
+				bidx >= 0 && bidx < 4096)
+			{
+				s_recs[didx].scen_cat = (int16_t)cat;
+				s_recs[didx].scen_bidx = (int16_t)bidx;
+			}
+		}
+	}
+
+	s_prespawn_active = 1;
+	s_prespawn_clear_stock = clear_stock;
+	s_prespawn_delete_count = 0;
+	for (i = 0; i < rec_cnt && s_prespawn_delete_count < FORGE_MAX_DEFAULT_OBJECT_EDITS; i++)
+	{
+		if (!s_recs[i].deleted)
+			continue;
+		s_prespawn_deletes[s_prespawn_delete_count].scenario_category = s_recs[i].scen_cat;
+		s_prespawn_deletes[s_prespawn_delete_count].scenario_block_index = s_recs[i].scen_bidx;
+		s_prespawn_deletes[s_prespawn_delete_count].orig_x = s_recs[i].ox;
+		s_prespawn_deletes[s_prespawn_delete_count].orig_y = s_recs[i].oy;
+		s_prespawn_deletes[s_prespawn_delete_count].orig_z = s_recs[i].oz;
+		snprintf(s_prespawn_deletes[s_prespawn_delete_count].tag_path,
+			sizeof(s_prespawn_deletes[s_prespawn_delete_count].tag_path),
+			"%s", s_recs[i].tag_path);
+		s_prespawn_delete_count++;
+	}
+}
+
+void forge_prespawn_load_for_map(char const *map_name)
+{
+	char const *slash;
+	char leaf[64];
+	int has_pending;
+	size_t sz = 0;
+	int used_prev = 0;
+	char *buf;
+
+	forge_prespawn_reset();
+	if (!map_name || !map_name[0] || game_connection() == _game_connection_network_client)
+		return;
+
+	slash = strrchr(map_name, '\\');
+	if (!slash)
+		slash = strrchr(map_name, '/');
+	if (_stricmp(slash ? (slash + 1) : map_name, "ui") == 0)
+		return;
+
+	has_pending = (s_pending_sidecar_leaf[0] != '\0');
+	if (!has_pending && !halo_server_mode())
+		return;
+
+	if (has_pending)
+		snprintf(leaf, sizeof(leaf), "%s", s_pending_sidecar_leaf);
+	else
+		snprintf(leaf, sizeof(leaf), "%s", slash ? (slash + 1) : map_name);
+
+	if (!forge_validate_map_leaf(leaf))
+		return;
+
+	buf = forge_load_verified_sidecar_with_fallback(leaf, &sz, &used_prev);
+	(void)used_prev;
+	if (!buf)
+		return;
+	forge_prespawn_parse_buffer(buf);
+	free(buf);
+}
+
+int forge_should_skip_scenario_object(
+	struct scenario_object_datum const *scenario_object,
+	struct tag_block const *palette)
+{
+	static struct
+	{
+		short object_type;
+		int16_t scen_cat;
+	} const cat_map[5] = {
+		{ _object_type_scenery, FORGE_SCEN_CAT_SCENERY },
+		{ _object_type_vehicle, FORGE_SCEN_CAT_VEHICLE },
+		{ _object_type_machine, FORGE_SCEN_CAT_MACHINE },
+		{ _object_type_control, FORGE_SCEN_CAT_CONTROL },
+		{ _object_type_light_fixture, FORGE_SCEN_CAT_LIGHT_FIXTURE }
+	};
+	struct scenario *scen;
+	int16_t scen_cat = FORGE_SCEN_CAT_NONE;
+	int16_t block_idx = -1;
+	long def_idx = NONE;
+	char const *tag_path = NULL;
+	int m_i;
+	int i;
+
+	if (!s_prespawn_active || !scenario_object || !palette)
+		return 0;
+	scen = global_scenario_try_and_get();
+	if (!scen)
+		return 0;
+
+	for (m_i = 0; m_i < 5; m_i++)
+	{
+		long elem_size = 0;
+		struct tag_block *datums = scenario_get_object_type_scenario_datums(scen, cat_map[m_i].object_type, &elem_size);
+		struct tag_block *scen_pal = scenario_get_object_type_scenario_palette(scen, cat_map[m_i].object_type);
+		if (scen_pal == palette && datums && datums->address && elem_size > 0)
+		{
+			uintptr_t base = (uintptr_t)datums->address;
+			uintptr_t ptr = (uintptr_t)scenario_object;
+			if (ptr >= base)
+			{
+				uintptr_t off = ptr - base;
+				uintptr_t idx = off / (uintptr_t)elem_size;
+				if ((off % (uintptr_t)elem_size) == 0 && idx < (uintptr_t)datums->count)
+				{
+					scen_cat = cat_map[m_i].scen_cat;
+					block_idx = (int16_t)idx;
+				}
+			}
+			break;
+		}
+	}
+
+	if (scen_cat == FORGE_SCEN_CAT_NONE || block_idx < 0)
+		return 0;
+	if (s_prespawn_clear_stock)
+		return 1;
+
+	if (VALID_INDEX(scenario_object->palette_entry_index, palette->count))
+	{
+		def_idx = TAG_BLOCK_GET_ELEMENT(
+			palette, scenario_object->palette_entry_index, struct scenario_object_palette_entry)->reference.index;
+		if (def_idx != NONE)
+			tag_path = tag_get_name(def_idx);
+	}
+
+	for (i = 0; i < s_prespawn_delete_count; i++)
+	{
+		struct forge_prespawn_delete_rec const *d = &s_prespawn_deletes[i];
+		if (d->scenario_category >= 0 && d->scenario_block_index >= 0)
+		{
+			if (d->scenario_category == scen_cat && d->scenario_block_index == block_idx)
+				return 1;
+		}
+		else
+		{
+			float dx = scenario_object->position.x - d->orig_x;
+			float dy = scenario_object->position.y - d->orig_y;
+			float dz = scenario_object->position.z - d->orig_z;
+			if (tag_path && d->tag_path[0] && _stricmp(tag_path, d->tag_path) != 0)
+				continue;
+			if (dx * dx + dy * dy <= 36.0f && (float)fabs((double)dz) <= 12.0f)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+int forge_prespawn_should_skip_netgame_equipment(
+	long equipment_block_index,
+	void const *position)
+{
+	real_point3d const *pos = (real_point3d const *)position;
+	int i;
+
+	if (!s_prespawn_active)
+		return 0;
+	if (s_prespawn_clear_stock)
+		return 1;
+	for (i = 0; i < s_prespawn_delete_count; i++)
+	{
+		struct forge_prespawn_delete_rec const *d = &s_prespawn_deletes[i];
+		if (d->scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT && d->scenario_block_index >= 0)
+		{
+			if ((long)d->scenario_block_index == equipment_block_index)
+				return 1;
+		}
+		else if (pos && d->scenario_category == FORGE_SCEN_CAT_NONE)
+		{
+			float dx = pos->x - d->orig_x;
+			float dy = pos->y - d->orig_y;
+			float dz = pos->z - d->orig_z;
+			if (dx * dx + dy * dy < 2.25f && dz * dz < 4.0f)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 static int does_custom_map_file_exist(char const *leaf)
 {
 	char d_map[160], host_map[512];
@@ -1819,6 +2283,12 @@ int forge_ui_save_copy_as(char const *new_map_name)
 	else
 	{
 		snprintf(clean_name, sizeof(clean_name), "%s", new_map_name);
+	}
+
+	if (!forge_validate_map_leaf(clean_name))
+	{
+		forge_set_status("ERROR: Invalid map name '%s'", clean_name);
+		return 0;
 	}
 
 	{
@@ -1929,8 +2399,11 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 	int32_t last_object_po = -1;
 	int32_t last_default_li = -1;
 	int32_t last_default_de = -1;
+	int32_t raw_def_seen = 0;
 	int16_t placed_to_li[FORGE_MAX_PLACED_OBJECTS];
 	int16_t def_to_li[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+	int16_t pre_cat[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+	int16_t pre_bidx[FORGE_MAX_DEFAULT_OBJECT_EDITS];
 	int map_i;
 
 	if (!cur)
@@ -1939,7 +2412,52 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 	for (map_i = 0; map_i < FORGE_MAX_PLACED_OBJECTS; map_i++)
 		placed_to_li[map_i] = -1;
 	for (map_i = 0; map_i < FORGE_MAX_DEFAULT_OBJECT_EDITS; map_i++)
+	{
 		def_to_li[map_i] = -1;
+		pre_cat[map_i] = FORGE_SCEN_CAT_NONE;
+		pre_bidx[map_i] = -1;
+	}
+
+	/* Pre-scan ClearStockObjects and DEFAULT_INDEX lines so scenario block indices are known before DEFAULT_EDIT matching. */
+	{
+		char const *scan = text_buf;
+		int scan_state = 0;
+		while (*scan)
+		{
+			size_t slen = 0;
+			char sline[256];
+			while (scan[slen] && scan[slen] != '\r' && scan[slen] != '\n')
+				slen++;
+			if (slen >= sizeof(sline))
+				slen = sizeof(sline) - 1u;
+			memcpy(sline, scan, slen);
+			sline[slen] = '\0';
+			scan += slen;
+			while (*scan == '\r' || *scan == '\n')
+				scan++;
+
+			if (strcmp(sline, "[ForgeState]") == 0)
+			{
+				scan_state = 1;
+			}
+			else if (strcmp(sline, "ClearStockObjects=1") == 0)
+			{
+				g_forge.edit_state.clear_stock_objects = 1;
+			}
+			else if (scan_state && strncmp(sline, "DEFAULT_INDEX|", 14) == 0)
+			{
+				int didx = -1, cat = -1, bidx = -1;
+				if (sscanf(sline + 14, "%d|%d|%d", &didx, &cat, &bidx) == 3 &&
+					didx >= 0 && didx < FORGE_MAX_DEFAULT_OBJECT_EDITS &&
+					cat >= 0 && cat <= FORGE_SCEN_CAT_LIGHT_FIXTURE &&
+					bidx >= 0 && bidx < 4096)
+				{
+					pre_cat[didx] = (int16_t)cat;
+					pre_bidx[didx] = (int16_t)bidx;
+				}
+			}
+		}
+	}
 
 	while (*cur)
 	{
@@ -1961,6 +2479,10 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 			g_forge.save_map_name_len = (int)strlen(g_forge.save_map_name);
 			g_forge.has_saved_map_once = 1;
 		}
+		else if (strcmp(line, "ClearStockObjects=1") == 0)
+		{
+			g_forge.edit_state.clear_stock_objects = 1;
+		}
 		else if (strcmp(line, "[ForgeState]") == 0)
 		{
 			in_forge_state = 1;
@@ -1972,13 +2494,19 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 			float x = 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0;
 			char tpath[256];
 			tpath[0] = 0;
+			last_object_li = -1;
+			last_object_po = -1;
 			(void)leaf;
 			(void)baked;
 			if (sscanf(line + 7, "%u|%d|%d|%f|%f|%f|%f|%f|%f|%d|%255[^\r\n]",
-					&grp, &src_cache, &baked, &x, &y, &z, &yaw, &pitch, &roll, &team, tpath) == 11 && tpath[0])
+					&grp, &src_cache, &baked, &x, &y, &z, &yaw, &pitch, &roll, &team, tpath) == 11 &&
+				tpath[0] &&
+				forge_valid_coord(x) && forge_valid_coord(y) && forge_valid_coord(z) &&
+				forge_valid_angle(yaw) && forge_valid_angle(pitch) && forge_valid_angle(roll))
 			{
 				int dup_li = -1;
 				int32_t chk_li;
+				team = forge_clamp_int(team, -1, 15);
 				for (chk_li = 0; chk_li < g_forge.live_instance_count; ++chk_li)
 				{
 					struct forge_live_instance const *ci = &g_forge.live_instances[chk_li];
@@ -2016,9 +2544,15 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 			int deleted = 0;
 			float ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0, nyaw = 0, npitch = 0, nroll = 0;
 			char tpath[256];
+			int32_t this_raw_idx = raw_def_seen++;
 			tpath[0] = 0;
+			last_default_li = -1;
+			last_default_de = -1;
 			if (sscanf(line + 13, "%u|%d|%f|%f|%f|%f|%f|%f|%f|%f|%f|%255[^\r\n]",
 					&grp, &deleted, &ox, &oy, &oz, &nx, &ny, &nz, &nyaw, &npitch, &nroll, tpath) == 12 &&
+				forge_valid_coord(ox) && forge_valid_coord(oy) && forge_valid_coord(oz) &&
+				forge_valid_coord(nx) && forge_valid_coord(ny) && forge_valid_coord(nz) &&
+				forge_valid_angle(nyaw) && forge_valid_angle(npitch) && forge_valid_angle(nroll) &&
 				g_forge.edit_state.default_edit_count < FORGE_MAX_DEFAULT_OBJECT_EDITS)
 			{
 				int32_t de_idx = g_forge.edit_state.default_edit_count++;
@@ -2027,15 +2561,47 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 				struct object_datum *obj;
 				long found_oidx = NONE;
 				float best_d2 = 36.0f;
+				float match_ox = ox, match_oy = oy, match_oz = oz;
 
 				memset(de, 0, sizeof(*de));
 				de->active = 1;
 				de->group_tag = (uint32_t)grp;
-				de->deleted = (uint8_t)deleted;
+				de->deleted = (uint8_t)(deleted ? 1 : 0);
+				de->scenario_category = (this_raw_idx >= 0 && this_raw_idx < FORGE_MAX_DEFAULT_OBJECT_EDITS) ? pre_cat[this_raw_idx] : FORGE_SCEN_CAT_NONE;
+				de->scenario_block_index = (this_raw_idx >= 0 && this_raw_idx < FORGE_MAX_DEFAULT_OBJECT_EDITS) ? pre_bidx[this_raw_idx] : -1;
 				de->orig_x = ox; de->orig_y = oy; de->orig_z = oz;
 				de->new_x = nx; de->new_y = ny; de->new_z = nz;
 				de->new_yaw = nyaw; de->new_pitch = npitch; de->new_roll = nroll;
 				snprintf(de->tag_path, sizeof(de->tag_path), "%s", tpath);
+				last_default_de = de_idx;
+
+				/* If exact scenario block index was recorded, match using exact scenario placement coordinates. */
+				if (de->scenario_category >= 0 && de->scenario_block_index >= 0)
+				{
+					struct scenario *scen_idx = global_scenario_try_and_get();
+					short ot = NONE;
+					if (de->scenario_category == FORGE_SCEN_CAT_SCENERY) ot = _object_type_scenery;
+					else if (de->scenario_category == FORGE_SCEN_CAT_VEHICLE) ot = _object_type_vehicle;
+					else if (de->scenario_category == FORGE_SCEN_CAT_MACHINE) ot = _object_type_machine;
+					else if (de->scenario_category == FORGE_SCEN_CAT_CONTROL) ot = _object_type_control;
+					else if (de->scenario_category == FORGE_SCEN_CAT_LIGHT_FIXTURE) ot = _object_type_light_fixture;
+					if (scen_idx && ot != NONE)
+					{
+						long esz = 0;
+						struct tag_block *db = scenario_get_object_type_scenario_datums(scen_idx, ot, &esz);
+						if (db && (long)de->scenario_block_index < db->count && esz >= (long)sizeof(struct scenario_object_datum))
+						{
+							struct scenario_object_datum const *so =
+								(struct scenario_object_datum const *)tag_block_get_element_with_size(db, (long)de->scenario_block_index, esz);
+							if (so)
+							{
+								match_ox = so->position.x;
+								match_oy = so->position.y;
+								match_oz = so->position.z;
+							}
+						}
+					}
+				}
 
 				/* Also update scenario placement blocks in RAM */
 				{
@@ -2118,9 +2684,9 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 							continue;
 						if (inst->group_tag != (uint32_t)grp || _stricmp(inst->tag_path, tpath) != 0)
 							continue;
-						dx = inst->orig_x - ox;
-						dy = inst->orig_y - oy;
-						dz = inst->orig_z - oz;
+						dx = inst->orig_x - match_ox;
+						dy = inst->orig_y - match_oy;
+						dz = inst->orig_z - match_oz;
 						d2 = dx * dx + dy * dy + dz * dz * 0.25f;
 						if (dx * dx + dy * dy <= max_xy_d2 && (float)fabs((double)dz) <= 12.0f && d2 < best_li_d2)
 						{
@@ -2136,9 +2702,9 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 						object_iterator_new(&iter, (unsigned long)-1, 0);
 						while ((obj = object_iterator_next(&iter)) != NULL)
 						{
-							float dx = obj->object.position.x - ox;
-							float dy = obj->object.position.y - oy;
-							float dz = obj->object.position.z - oz;
+							float dx = obj->object.position.x - match_ox;
+							float dy = obj->object.position.y - match_oy;
+							float dz = obj->object.position.z - match_oz;
 							float d2 = dx * dx + dy * dy + dz * dz * 0.25f;
 							int claimed = 0;
 							if (obj->object.parent_object_index != NONE)
@@ -2198,6 +2764,8 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 							dinst->edit_entry_index = de_idx;
 							dinst->group_tag = (uint32_t)grp;
 							dinst->is_default_scenario_object = 1;
+							dinst->scenario_category = de->scenario_category;
+							dinst->scenario_block_index = de->scenario_block_index;
 							dinst->death_tick = -1;
 							dinst->orig_x = ox;
 							dinst->orig_y = oy;
@@ -2216,6 +2784,11 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 						if (li_idx >= 0)
 						{
 							g_forge.live_instances[li_idx].edit_entry_index = de_idx;
+							if (de->scenario_category >= 0 && de->scenario_block_index >= 0)
+							{
+								g_forge.live_instances[li_idx].scenario_category = de->scenario_category;
+								g_forge.live_instances[li_idx].scenario_block_index = de->scenario_block_index;
+							}
 							forge_3d_move_instance(li_idx, nx, ny, nz, nyaw, npitch, nroll, 0);
 						}
 					}
@@ -2254,7 +2827,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 
 				if (pmode >= NUMBER_OF_FORGE_PHYSICS_MODES) pmode = 0;
 				if (gid > FORGE_MAX_WELD_GROUPS) gid = 0;
-				if (rsec < 0) rsec = 0;
+				rsec = forge_clamp_int(rsec, 0, 3600);
 
 				if (target_de >= 0 && target_de < g_forge.edit_state.default_edit_count)
 				{
@@ -2281,12 +2854,8 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 			{
 				if (last_object_po >= 0 && last_object_po < g_forge.edit_state.placed_object_count)
 					g_forge.edit_state.placed_objects[last_object_po].gametype_flags = (uint16_t)gflags;
-				else if (g_forge.edit_state.placed_object_count > 0)
-					g_forge.edit_state.placed_objects[g_forge.edit_state.placed_object_count - 1].gametype_flags = (uint16_t)gflags;
 				if (last_object_li >= 0 && last_object_li < g_forge.live_instance_count)
 					g_forge.live_instances[last_object_li].gametype_flags = (uint16_t)gflags;
-				else if (g_forge.live_instance_count > 0)
-					g_forge.live_instances[g_forge.live_instance_count - 1].gametype_flags = (uint16_t)gflags;
 			}
 		}
 		else if (in_forge_state && strncmp(line, "OBJECT_PROPS|", 13) == 0)
@@ -2305,7 +2874,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 				pidx = last_object_po;
 				parsed = 1;
 			}
-			if (parsed)
+			if (parsed && (last_object_po >= 0 || last_object_li >= 0))
 			{
 				int32_t target_po = (pidx >= 0 && pidx < g_forge.edit_state.placed_object_count) ? pidx : last_object_po;
 				int32_t target_li = (target_po >= 0 && target_po < FORGE_MAX_PLACED_OBJECTS && placed_to_li[target_po] >= 0)
@@ -2313,7 +2882,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 
 				if (pmode >= NUMBER_OF_FORGE_PHYSICS_MODES) pmode = 0;
 				if (gid > FORGE_MAX_WELD_GROUPS) gid = 0;
-				if (rsec < 0) rsec = 0;
+				rsec = forge_clamp_int(rsec, 0, 3600);
 
 				if (target_po >= 0 && target_po < g_forge.edit_state.placed_object_count)
 				{
@@ -2338,8 +2907,11 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 			float sx = 0, sy = 0, sz = 0, syaw = 0;
 			int steam = 0;
 			unsigned int sgflags = 0;
-			if (sscanf(line + 6, "%f|%f|%f|%f|%d|%u", &sx, &sy, &sz, &syaw, &steam, &sgflags) >= 5)
+			if (sscanf(line + 6, "%f|%f|%f|%f|%d|%u", &sx, &sy, &sz, &syaw, &steam, &sgflags) >= 5 &&
+				forge_valid_coord(sx) && forge_valid_coord(sy) && forge_valid_coord(sz) &&
+				forge_valid_angle(syaw))
 			{
+				steam = forge_clamp_int(steam, -1, 15);
 				if (!cleared_default_spawns)
 				{
 					int li;
@@ -2375,8 +2947,12 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 		{
 			float fx = 0, fy = 0, fz = 0, fyaw = 0;
 			int ftype = 0, fusage = 0;
-			if (sscanf(line + 13, "%f|%f|%f|%f|%d|%d", &fx, &fy, &fz, &fyaw, &ftype, &fusage) >= 6)
+			if (sscanf(line + 13, "%f|%f|%f|%f|%d|%d", &fx, &fy, &fz, &fyaw, &ftype, &fusage) >= 6 &&
+				forge_valid_coord(fx) && forge_valid_coord(fy) && forge_valid_coord(fz) &&
+				forge_valid_angle(fyaw))
 			{
+				ftype = forge_clamp_int(ftype, 0, 12);
+				fusage = forge_clamp_int(fusage, -1, 15);
 				if (!cleared_default_flags)
 				{
 					int li;
@@ -2487,8 +3063,6 @@ void forge_load_saved_map_state_if_present(char const *map_name)
 {
 	char const *slash;
 	char leaf[64];
-	char txt_path[512];
-	FILE *f;
 
 	if (!map_name || !map_name[0])
 		return;
@@ -2532,9 +3106,7 @@ void forge_load_saved_map_state_if_present(char const *map_name)
 					uint32_t g = (uint32_t)instances[ti].group_tag;
 					if (!instances[ti].base_address)
 						continue;
-					if (g == 'vehi')
-						patch_vehicle_tag_for_player_driving(instances[ti].tag_index, instances[ti].name);
-					else if (g == 'scen' || g == 'mach' || g == 'ctrl')
+					if (g == 'scen' || g == 'mach' || g == 'ctrl')
 						patch_forge_device_tag_runtime(instances[ti].tag_index, g, instances[ti].name);
 				}
 			}
@@ -2580,63 +3152,168 @@ void forge_load_saved_map_state_if_present(char const *map_name)
 		}
 
 		/* 0. If a sidecar custom_maps/<leaf>.txt exists (either explicitly selected via Edit Maps / Forge Maps
-		      or on a dedicated server), load it now.
+		      or on a dedicated server), validate checksum and load it (falling back to .prev if corrupt).
 		      When launching a stock map directly without selecting a custom sidecar, do NOT auto-load a sidecar. */
-		f = NULL;
-		if (has_pending_sidecar || halo_server_mode())
+		if ((has_pending_sidecar || halo_server_mode()) && forge_validate_map_leaf(leaf))
 		{
-			char d_txt[160];
-			snprintf(d_txt, sizeof(d_txt), "d:\\custom_maps\\%s.txt", leaf);
-			txt_path[0] = '\0';
-			platform_translate_path(d_txt, txt_path, sizeof(txt_path));
-			f = txt_path[0] ? fopen(txt_path, "rb") : NULL;
-			if (!f)
+			size_t rd = 0;
+			int used_prev = 0;
+			char *buf = forge_load_verified_sidecar_with_fallback(leaf, &rd, &used_prev);
+			(void)rd;
+			if (buf)
 			{
-				snprintf(txt_path, sizeof(txt_path), "custom_maps/%s.txt", leaf);
-				f = fopen(txt_path, "rb");
+				forge_runtime_init();
+				snprintf(g_forge.save_map_name, sizeof(g_forge.save_map_name), "%s", leaf);
+				g_forge.save_map_name_len = (int)strlen(g_forge.save_map_name);
+				if (halo_server_mode() || has_pending_sidecar)
+					g_forge.has_saved_map_once = 1;
+				parse_forge_state_text_buffer(buf, leaf);
+				free(buf);
+				if (used_prev)
+					forge_set_status("Warning: '%s.txt' failed checksum; loaded '.prev' backup!", leaf);
+				if (halo_server_mode())
+					forge_ui_save_copy_as(leaf);
+				return;
 			}
-		}
-		if (f)
-		{
-			long sz;
-			fseek(f, 0, SEEK_END);
-			sz = ftell(f);
-			fseek(f, 0, SEEK_SET);
-			if (sz > 0 && sz < 4 * 1024 * 1024)
-			{
-				char *buf = (char *)malloc((size_t)sz + 1u);
-				if (buf)
-				{
-					size_t rd = fread(buf, 1, (size_t)sz, f);
-					buf[rd] = 0;
-					fclose(f);
-					forge_runtime_init();
-					snprintf(g_forge.save_map_name, sizeof(g_forge.save_map_name), "%s", leaf);
-					g_forge.save_map_name_len = (int)strlen(g_forge.save_map_name);
-					if (halo_server_mode() || has_pending_sidecar)
-						g_forge.has_saved_map_once = 1;
-					parse_forge_state_text_buffer(buf, leaf);
-					free(buf);
-					if (halo_server_mode())
-						forge_ui_save_copy_as(leaf);
-					return;
-				}
-			}
-			fclose(f);
 		}
 	}
+}
+
+struct forge_str_buf
+{
+	char *data;
+	size_t len;
+	size_t cap;
+	int failed;
+};
+
+static void forge_sbuf_appendf(struct forge_str_buf *sb, char const *fmt, ...)
+{
+	char stack_buf[512];
+	va_list ap;
+	int needed;
+	size_t need_sz;
+
+	if (!sb || sb->failed)
+		return;
+	va_start(ap, fmt);
+	needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+	va_end(ap);
+	if (needed < 0)
+	{
+		sb->failed = 1;
+		return;
+	}
+	need_sz = (size_t)needed;
+	if (sb->len + need_sz + 1u > sb->cap)
+	{
+		size_t new_cap = (sb->cap == 0) ? 4096u : sb->cap;
+		char *nb;
+		while (new_cap < sb->len + need_sz + 1u)
+			new_cap *= 2u;
+		nb = (char *)realloc(sb->data, new_cap);
+		if (!nb)
+		{
+			sb->failed = 1;
+			return;
+		}
+		sb->data = nb;
+		sb->cap = new_cap;
+	}
+	if (need_sz < sizeof(stack_buf))
+	{
+		memcpy(sb->data + sb->len, stack_buf, need_sz);
+	}
+	else
+	{
+		va_start(ap, fmt);
+		vsnprintf(sb->data + sb->len, need_sz + 1u, fmt, ap);
+		va_end(ap);
+	}
+	sb->len += need_sz;
+	sb->data[sb->len] = '\0';
+}
+
+static int forge_atomic_write_txt_with_prev(
+	char const *txt_path,
+	char const *header,
+	size_t header_len,
+	char const *body,
+	size_t body_len,
+	int simulate_write_fail)
+{
+	char tmp_path[528];
+	char prev_path[528];
+	FILE *f;
+	size_t w1, w2;
+	int has_existing = 0;
+
+	if (!txt_path || !txt_path[0] || !header || !body)
+		return 0;
+
+	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", txt_path);
+	snprintf(prev_path, sizeof(prev_path), "%s.prev", txt_path);
+
+	f = fopen(tmp_path, "wb");
+	if (!f)
+		return 0;
+
+	w1 = fwrite(header, 1, header_len, f);
+	w2 = fwrite(body, 1, body_len, f);
+	if (simulate_write_fail || w1 != header_len || w2 != body_len || ferror(f) || fflush(f) != 0)
+	{
+		fclose(f);
+		remove(tmp_path);
+		return 0;
+	}
+	if (fclose(f) != 0)
+	{
+		remove(tmp_path);
+		return 0;
+	}
+
+	/* Rotate existing live sidecar to .prev only after .tmp was flushed and closed cleanly. */
+	f = fopen(txt_path, "rb");
+	if (f)
+	{
+		has_existing = 1;
+		fclose(f);
+	}
+	if (has_existing)
+	{
+		remove(prev_path);
+		if (forge_host_rename(txt_path, prev_path) != 0)
+		{
+			remove(tmp_path);
+			return 0;
+		}
+	}
+
+	if (forge_host_rename(tmp_path, txt_path) != 0)
+	{
+		if (has_existing)
+			forge_host_rename(prev_path, txt_path);
+		remove(tmp_path);
+		return 0;
+	}
+	return 1;
 }
 
 static int forge_write_sidecar_state_file(char const *leaf)
 {
 	char txt_path[512];
-	char tmp_path[520];
-	FILE *f;
+	char header_buf[1024];
+	char base_map_str[128];
+	struct forge_str_buf body;
+	uint32_t body_crc;
+	int h_len;
 	int i;
 	int def_emit_idx = 0;
 	int placed_emit_idx = 0;
+	int is_baked_val = 0;
+	int ok = 0;
 
-	if (!leaf || !leaf[0])
+	if (!forge_validate_map_leaf(leaf))
 		return 0;
 
 	{
@@ -2657,164 +3334,142 @@ static int forge_write_sidecar_state_file(char const *leaf)
 		if (!txt_path[0])
 			snprintf(txt_path, sizeof(txt_path), "custom_maps/%s.txt", leaf);
 	}
-	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", txt_path);
-	f = fopen(tmp_path, "wb");
-	if (!f)
+
+	if (s_active_sidecar_base_map[0] != '\0')
+		snprintf(base_map_str, sizeof(base_map_str), "%s", s_active_sidecar_base_map);
+	else
+		snprintf(base_map_str, sizeof(base_map_str), "%s", forge_get_active_map_name());
+
+	/* Ensure any live instances each have an up-to-date entry in edit_state before saving,
+	   and deduplicate only exact overlapping placed_objects entries. */
 	{
-		snprintf(txt_path, sizeof(txt_path), "custom_maps/%s.txt", leaf);
-		snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", txt_path);
-		f = fopen(tmp_path, "wb");
+		int32_t li_idx;
+		int p_i, p_j;
+		uint8_t used_po[FORGE_MAX_PLACED_OBJECTS];
+		memset(used_po, 0, sizeof(used_po));
+		for (li_idx = 0; li_idx < g_forge.live_instance_count; ++li_idx)
+		{
+			struct forge_live_instance *inst = &g_forge.live_instances[li_idx];
+			if (!inst->active || inst->is_default_scenario_object ||
+				!inst->tag_path[0] || strncmp(inst->tag_path, "streaming\\", 10) == 0 ||
+				inst->x < -90000.0f)
+			{
+				continue;
+			}
+			if (inst->group_tag != 'spwn' && inst->group_tag != 'tele' && inst->group_tag != 'flag')
+			{
+				int32_t po_idx = inst->edit_entry_index;
+				if (po_idx < 0 || po_idx >= g_forge.edit_state.placed_object_count || used_po[po_idx])
+				{
+					if (g_forge.edit_state.placed_object_count < FORGE_MAX_PLACED_OBJECTS)
+					{
+						po_idx = g_forge.edit_state.placed_object_count++;
+						inst->edit_entry_index = po_idx;
+					}
+					else
+					{
+						po_idx = -1;
+					}
+				}
+				if (po_idx >= 0 && po_idx < FORGE_MAX_PLACED_OBJECTS)
+				{
+					struct forge_placed_object_entry *po = &g_forge.edit_state.placed_objects[po_idx];
+					used_po[po_idx] = 1u;
+					po->active = 1;
+					po->source_cache_id = inst->source_cache_id;
+					po->group_tag = inst->group_tag;
+					po->gametype_flags = inst->gametype_flags;
+					po->respawn_timer_sec = inst->respawn_timer_sec;
+					po->physics_mode = inst->physics_mode;
+					po->group_id = inst->group_id;
+					snprintf(po->tag_path, sizeof(po->tag_path), "%s", inst->tag_path);
+					po->x = inst->x;
+					po->y = inst->y;
+					po->z = inst->z;
+					po->yaw = inst->yaw;
+					po->pitch = inst->pitch;
+					po->roll = inst->roll;
+					po->team_index = inst->team_designator;
+				}
+			}
+		}
+		for (p_i = 0; p_i < g_forge.edit_state.placed_object_count; ++p_i)
+		{
+			struct forge_placed_object_entry *a = &g_forge.edit_state.placed_objects[p_i];
+			if (!a->active || !a->tag_path[0] || a->x < -90000.0f)
+				continue;
+			for (p_j = p_i + 1; p_j < g_forge.edit_state.placed_object_count; ++p_j)
+			{
+				struct forge_placed_object_entry *b = &g_forge.edit_state.placed_objects[p_j];
+				float dx, dy, dz;
+				if (!b->active || b->group_tag != a->group_tag || strcmp(b->tag_path, a->tag_path) != 0)
+					continue;
+				dx = a->x - b->x;
+				dy = a->y - b->y;
+				dz = a->z - b->z;
+				if (dx * dx + dy * dy + dz * dz < 0.0001f && !used_po[p_j])
+					b->active = 0;
+			}
+		}
 	}
-	if (!f)
-		return 0;
 
+	memset(&body, 0, sizeof(body));
+	forge_sbuf_appendf(&body, "[ForgeState]\r\n");
+
+	for (i = 0; i < g_forge.edit_state.default_edit_count; i++)
 	{
-		char base_map_str[128];
-		int is_baked_val = 0;
-
-		if (s_active_sidecar_base_map[0] != '\0')
-			snprintf(base_map_str, sizeof(base_map_str), "%s", s_active_sidecar_base_map);
-		else
-			snprintf(base_map_str, sizeof(base_map_str), "%s", forge_get_active_map_name());
-
-		/* Ensure any network-replicated or client-streamed live instances (including on a Joiner)
-		   each have a distinct, up-to-date entry in edit_state before saving, and deduplicate
-		   only exact overlapping placed_objects entries. */
+		struct forge_default_object_edit const *de = &g_forge.edit_state.default_edits[i];
+		if (!de->active)
+			continue;
+		forge_sbuf_appendf(&body,
+			"DEFAULT_EDIT|%u|%d|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%s\r\n",
+			(unsigned)de->group_tag, (int)de->deleted,
+			de->orig_x, de->orig_y, de->orig_z,
+			de->new_x, de->new_y, de->new_z,
+			de->new_yaw, de->new_pitch, de->new_roll,
+			de->tag_path);
+		if (de->scenario_category >= 0 && de->scenario_block_index >= 0)
 		{
-			int32_t li_idx;
-			int p_i, p_j;
-			uint8_t used_po[FORGE_MAX_PLACED_OBJECTS];
-			memset(used_po, 0, sizeof(used_po));
-			for (li_idx = 0; li_idx < g_forge.live_instance_count; ++li_idx)
-			{
-				struct forge_live_instance *inst = &g_forge.live_instances[li_idx];
-				if (!inst->active || inst->is_default_scenario_object ||
-					!inst->tag_path[0] || strncmp(inst->tag_path, "streaming\\", 10) == 0 ||
-					inst->x < -90000.0f)
-				{
-					continue;
-				}
-				if (inst->group_tag != 'spwn' && inst->group_tag != 'tele' && inst->group_tag != 'flag')
-				{
-					int32_t po_idx = inst->edit_entry_index;
-					if (po_idx < 0 || po_idx >= g_forge.edit_state.placed_object_count || used_po[po_idx])
-					{
-						if (g_forge.edit_state.placed_object_count < FORGE_MAX_PLACED_OBJECTS)
-						{
-							po_idx = g_forge.edit_state.placed_object_count++;
-							inst->edit_entry_index = po_idx;
-						}
-						else
-						{
-							po_idx = -1;
-						}
-					}
-					if (po_idx >= 0 && po_idx < FORGE_MAX_PLACED_OBJECTS)
-					{
-						struct forge_placed_object_entry *po = &g_forge.edit_state.placed_objects[po_idx];
-						used_po[po_idx] = 1u;
-						po->active = 1;
-						po->source_cache_id = inst->source_cache_id;
-						po->group_tag = inst->group_tag;
-						po->gametype_flags = inst->gametype_flags;
-						po->respawn_timer_sec = inst->respawn_timer_sec;
-						po->physics_mode = inst->physics_mode;
-						po->group_id = inst->group_id;
-						snprintf(po->tag_path, sizeof(po->tag_path), "%s", inst->tag_path);
-						po->x = inst->x;
-						po->y = inst->y;
-						po->z = inst->z;
-						po->yaw = inst->yaw;
-						po->pitch = inst->pitch;
-						po->roll = inst->roll;
-						po->team_index = inst->team_designator;
-					}
-				}
-			}
-			for (p_i = 0; p_i < g_forge.edit_state.placed_object_count; ++p_i)
-			{
-				struct forge_placed_object_entry *a = &g_forge.edit_state.placed_objects[p_i];
-				if (!a->active || !a->tag_path[0] || a->x < -90000.0f)
-					continue;
-				for (p_j = p_i + 1; p_j < g_forge.edit_state.placed_object_count; ++p_j)
-				{
-					struct forge_placed_object_entry *b = &g_forge.edit_state.placed_objects[p_j];
-					float dx, dy, dz;
-					if (!b->active || b->group_tag != a->group_tag || strcmp(b->tag_path, a->tag_path) != 0)
-						continue;
-					dx = a->x - b->x;
-					dy = a->y - b->y;
-					dz = a->z - b->z;
-					if (dx * dx + dy * dy + dz * dz < 0.0001f &&
-						!used_po[p_j])
-					{
-						b->active = 0;
-					}
-				}
-			}
+			forge_sbuf_appendf(&body, "DEFAULT_INDEX|%d|%d|%d\r\n",
+				def_emit_idx, (int)de->scenario_category, (int)de->scenario_block_index);
 		}
-
-		fprintf(f,
-			"[OpenCE Forge Map]\r\n"
-			"ForgeSource=UserCreated\r\n"
-			"Map Name: %s\r\n"
-			"Base Map: %s\r\n"
-			"Author: OpenCE : Forge Creator\r\n"
-			"Objects Placed: %d\r\n"
-			"[ForgeState]\r\n",
-			leaf,
-			base_map_str,
-			(int)g_forge.edit_state.placed_object_count);
-
-		for (i = 0; i < g_forge.edit_state.default_edit_count; i++)
+		if (!de->deleted && de->gametype_flags != 0 && de->gametype_flags != 0x0FFFu)
 		{
-			struct forge_default_object_edit const *de = &g_forge.edit_state.default_edits[i];
-			if (!de->active)
-				continue;
-			fprintf(f,
-				"DEFAULT_EDIT|%u|%d|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%s\r\n",
-				(unsigned)de->group_tag, (int)de->deleted,
-				de->orig_x, de->orig_y, de->orig_z,
-				de->new_x, de->new_y, de->new_z,
-				de->new_yaw, de->new_pitch, de->new_roll,
-				de->tag_path);
-			if (!de->deleted && de->gametype_flags != 0 && de->gametype_flags != 0x0FFFu)
-			{
-				fprintf(f, "DEFAULT_GAMETYPE|%d|%u\r\n", def_emit_idx, (unsigned)de->gametype_flags);
-			}
-			if (!de->deleted &&
-				(de->physics_mode != 0 || de->respawn_timer_sec > 0 || de->group_id != 0))
-			{
-				fprintf(f,
-					"DEFAULT_PROPS|%d|%u|%d|%u\r\n",
-					def_emit_idx,
-					(unsigned)de->physics_mode,
-					(int)de->respawn_timer_sec,
-					(unsigned)de->group_id);
-			}
-			def_emit_idx++;
+			forge_sbuf_appendf(&body, "DEFAULT_GAMETYPE|%d|%u\r\n", def_emit_idx, (unsigned)de->gametype_flags);
 		}
-		for (i = 0; i < g_forge.edit_state.placed_object_count; i++)
+		if (!de->deleted &&
+			(de->physics_mode != 0 || de->respawn_timer_sec > 0 || de->group_id != 0))
 		{
-			struct forge_placed_object_entry const *po = &g_forge.edit_state.placed_objects[i];
-			if (!po->active || !po->tag_path[0] || po->x < -90000.0f)
-				continue;
-			fprintf(f,
-				"OBJECT|%u|%d|%d|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%d|%s\r\n",
-				(unsigned)po->group_tag,
-				(int)po->source_cache_id,
-				is_baked_val,
-				po->x, po->y, po->z,
-				po->yaw, po->pitch, po->roll,
-				(int)po->team_index,
-				po->tag_path);
+			forge_sbuf_appendf(&body,
+				"DEFAULT_PROPS|%d|%u|%d|%u\r\n",
+				def_emit_idx,
+				(unsigned)de->physics_mode,
+				(int)de->respawn_timer_sec,
+				(unsigned)de->group_id);
+		}
+		def_emit_idx++;
+	}
+	for (i = 0; i < g_forge.edit_state.placed_object_count; i++)
+	{
+		struct forge_placed_object_entry const *po = &g_forge.edit_state.placed_objects[i];
+		if (!po->active || !po->tag_path[0] || po->x < -90000.0f)
+			continue;
+		forge_sbuf_appendf(&body,
+			"OBJECT|%u|%d|%d|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%d|%s\r\n",
+			(unsigned)po->group_tag,
+			(int)po->source_cache_id,
+			is_baked_val,
+			po->x, po->y, po->z,
+			po->yaw, po->pitch, po->roll,
+			(int)po->team_index,
+			po->tag_path);
 		if (po->gametype_flags != 0 && po->gametype_flags != 0x0FFFu)
 		{
-			fprintf(f, "OBJECT_GAMETYPE|%u\r\n", (unsigned)po->gametype_flags);
+			forge_sbuf_appendf(&body, "OBJECT_GAMETYPE|%u\r\n", (unsigned)po->gametype_flags);
 		}
 		if (po->physics_mode != 0 || po->respawn_timer_sec > 0 || po->group_id != 0)
 		{
-			fprintf(f,
+			forge_sbuf_appendf(&body,
 				"OBJECT_PROPS|%d|%u|%d|%u\r\n",
 				placed_emit_idx,
 				(unsigned)po->physics_mode,
@@ -2822,7 +3477,6 @@ static int forge_write_sidecar_state_file(char const *leaf)
 				(unsigned)po->group_id);
 		}
 		placed_emit_idx++;
-	}
 	}
 	if (g_forge.edit_state.replace_player_spawns)
 	{
@@ -2837,7 +3491,7 @@ static int forge_write_sidecar_state_file(char const *leaf)
 				(smode == 3) ? 0x0004u :
 				(smode == 4) ? 0x0008u :
 				(smode == 5) ? 0x0010u : 0u;
-			fprintf(f,
+			forge_sbuf_appendf(&body,
 				"SPAWN|%.4f|%.4f|%.4f|%.4f|%d|%u\r\n",
 				sp->x, sp->y, sp->z, sp->yaw,
 				steam,
@@ -2849,7 +3503,7 @@ static int forge_write_sidecar_state_file(char const *leaf)
 		for (i = 0; i < g_forge.edit_state.netgame_flag_count; i++)
 		{
 			struct forge_netgame_flag_entry const *nf = &g_forge.edit_state.netgame_flags[i];
-			fprintf(f,
+			forge_sbuf_appendf(&body,
 				"NETGAME_FLAG|%.4f|%.4f|%.4f|%.4f|%d|%d\r\n",
 				nf->x, nf->y, nf->z, nf->yaw,
 				(int)nf->type,
@@ -2857,13 +3511,42 @@ static int forge_write_sidecar_state_file(char const *leaf)
 		}
 	}
 
-	fclose(f);
-	if (forge_host_rename(tmp_path, txt_path) != 0)
+	if (body.failed || !body.data)
 	{
-		remove(tmp_path);
+		free(body.data);
 		return 0;
 	}
-	return 1;
+
+	body_crc = forge_crc32_skip_cr(body.data, body.len);
+	h_len = snprintf(header_buf, sizeof(header_buf),
+		"[OpenCE Forge Map]\r\n"
+		"ForgeSource=UserCreated\r\n"
+		"Map Name: %s\r\n"
+		"Base Map: %s\r\n"
+		"Author: OpenCE : Forge Creator\r\n"
+		"Objects Placed: %d\r\n"
+		"FormatVersion=2\r\n"
+		"%s"
+		"Checksum=%08x\r\n",
+		leaf,
+		base_map_str,
+		(int)g_forge.edit_state.placed_object_count,
+		g_forge.edit_state.clear_stock_objects ? "ClearStockObjects=1\r\n" : "",
+		(unsigned)body_crc);
+	if (h_len <= 0 || (size_t)h_len >= sizeof(header_buf))
+	{
+		free(body.data);
+		return 0;
+	}
+
+	ok = forge_atomic_write_txt_with_prev(txt_path, header_buf, (size_t)h_len, body.data, body.len, 0);
+	if (!ok)
+	{
+		snprintf(txt_path, sizeof(txt_path), "custom_maps/%s.txt", leaf);
+		ok = forge_atomic_write_txt_with_prev(txt_path, header_buf, (size_t)h_len, body.data, body.len, 0);
+	}
+	free(body.data);
+	return ok;
 }
 
 void forge_server_mark_dirty(void)

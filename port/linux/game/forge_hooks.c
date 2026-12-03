@@ -1962,13 +1962,17 @@ static struct
 	int32_t pending_gp[FORGE_BIND_COUNT];
 	float pending_look_sens;
 	float pending_fly_speed;
+	int pending_hold_to_delete;
+	int pending_held_facing;
+	float pending_grab_min;
+	float pending_grab_max;
 	int slot; /* 0 = Keyboard/Mouse, 1 = Controller */
 	int capturing_action; /* -1 when idle, 0..FORGE_BIND_COUNT-1 when waiting for input */
 	int capturing_slot;
 	unsigned long capture_start_ms;
 	int prev_vk_down[256];
 	int prev_gp_down[FORGE_GP_COUNT];
-} s_forge_controls_ui = { 0, { 0 }, { 0 }, 1.0f, 1.0f, 0, -1, 0, 0, { 0 }, { 0 } };
+} s_forge_controls_ui = { 0, { 0 }, { 0 }, 1.0f, 1.0f, 0, 0, 1.5f, 25.0f, 0, -1, 0, 0, { 0 }, { 0 } };
 
 static char const *const s_forge_bind_labels[FORGE_BIND_COUNT] = {
 	"FORGE / SPARTAN",
@@ -2024,6 +2028,10 @@ static void forge_controls_ui_ensure_loaded(void)
 		}
 		s_forge_controls_ui.pending_look_sens = (g_forge.controller_look_sens >= 0.25f) ? g_forge.controller_look_sens : 1.0f;
 		s_forge_controls_ui.pending_fly_speed = (g_forge.controller_fly_speed >= 0.25f) ? g_forge.controller_fly_speed : 1.0f;
+		s_forge_controls_ui.pending_hold_to_delete = g_forge.hold_to_delete_enabled ? 1 : 0;
+		s_forge_controls_ui.pending_held_facing = g_forge.held_facing_mode ? 1 : 0;
+		s_forge_controls_ui.pending_grab_min = (g_forge.grab_min_distance >= 0.5f && g_forge.grab_min_distance <= 8.0f) ? g_forge.grab_min_distance : 1.5f;
+		s_forge_controls_ui.pending_grab_max = (g_forge.grab_max_distance >= 6.0f && g_forge.grab_max_distance <= 60.0f) ? g_forge.grab_max_distance : 25.0f;
 		s_forge_controls_ui.capturing_action = -1;
 		s_forge_controls_ui.initialized = 1;
 	}
@@ -2066,6 +2074,11 @@ boolean forge_controls_menu_event(
 			int32_t saved_gp[FORGE_BIND_COUNT];
 			float saved_ls = g_forge.controller_look_sens;
 			float saved_fs = g_forge.controller_fly_speed;
+			int saved_hd = g_forge.hold_to_delete_enabled;
+			int saved_hf = g_forge.held_facing_mode;
+			float saved_gmin = g_forge.grab_min_distance;
+			float saved_gmax = g_forge.grab_max_distance;
+			float saved_gdef = g_forge.grab_default_distance;
 			for (i = 0; i < FORGE_BIND_COUNT; i++)
 			{
 				saved_vk[i] = g_forge.bind_vk[i];
@@ -2081,8 +2094,17 @@ boolean forge_controls_menu_event(
 			}
 			s_forge_controls_ui.pending_look_sens = 1.0f;
 			s_forge_controls_ui.pending_fly_speed = 1.0f;
+			s_forge_controls_ui.pending_hold_to_delete = 0;
+			s_forge_controls_ui.pending_held_facing = 0;
+			s_forge_controls_ui.pending_grab_min = 1.5f;
+			s_forge_controls_ui.pending_grab_max = 25.0f;
 			g_forge.controller_look_sens = saved_ls;
 			g_forge.controller_fly_speed = saved_fs;
+			g_forge.hold_to_delete_enabled = saved_hd;
+			g_forge.held_facing_mode = saved_hf;
+			g_forge.grab_min_distance = saved_gmin;
+			g_forge.grab_max_distance = saved_gmax;
+			g_forge.grab_default_distance = saved_gdef;
 			s_forge_controls_ui.capturing_action = -1;
 			return TRUE;
 		}
@@ -2098,6 +2120,14 @@ boolean forge_controls_menu_event(
 		}
 		g_forge.controller_look_sens = s_forge_controls_ui.pending_look_sens;
 		g_forge.controller_fly_speed = s_forge_controls_ui.pending_fly_speed;
+		g_forge.hold_to_delete_enabled = s_forge_controls_ui.pending_hold_to_delete;
+		g_forge.held_facing_mode = s_forge_controls_ui.pending_held_facing;
+		g_forge.grab_min_distance = s_forge_controls_ui.pending_grab_min;
+		g_forge.grab_max_distance = s_forge_controls_ui.pending_grab_max;
+		if (g_forge.grab_default_distance < g_forge.grab_min_distance)
+			g_forge.grab_default_distance = g_forge.grab_min_distance;
+		if (g_forge.grab_default_distance > g_forge.grab_max_distance)
+			g_forge.grab_default_distance = g_forge.grab_max_distance;
 		forge_controls_save();
 		return orig_pc_menu_event_function_invoke(widget, event_ptr, function_index, widget_deleted);
 	}
@@ -2139,6 +2169,34 @@ boolean forge_controls_menu_event(
 				if (s_forge_controls_ui.pending_fly_speed > 2.50f) s_forge_controls_ui.pending_fly_speed = 2.50f;
 				return TRUE;
 			}
+			if (row_idx == 2)
+			{
+				s_forge_controls_ui.pending_hold_to_delete = !s_forge_controls_ui.pending_hold_to_delete;
+				return TRUE;
+			}
+			if (row_idx == 3)
+			{
+				s_forge_controls_ui.pending_held_facing = !s_forge_controls_ui.pending_held_facing;
+				return TRUE;
+			}
+			if (row_idx == 4)
+			{
+				s_forge_controls_ui.pending_grab_min += (float)dir * 0.5f;
+				if (s_forge_controls_ui.pending_grab_min < 0.5f) s_forge_controls_ui.pending_grab_min = 0.5f;
+				if (s_forge_controls_ui.pending_grab_min > 8.0f) s_forge_controls_ui.pending_grab_min = 8.0f;
+				if (s_forge_controls_ui.pending_grab_min > s_forge_controls_ui.pending_grab_max - 1.0f)
+					s_forge_controls_ui.pending_grab_min = s_forge_controls_ui.pending_grab_max - 1.0f;
+				return TRUE;
+			}
+			if (row_idx == 5)
+			{
+				s_forge_controls_ui.pending_grab_max += (float)dir * 2.5f;
+				if (s_forge_controls_ui.pending_grab_max < 6.0f) s_forge_controls_ui.pending_grab_max = 6.0f;
+				if (s_forge_controls_ui.pending_grab_max > 60.0f) s_forge_controls_ui.pending_grab_max = 60.0f;
+				if (s_forge_controls_ui.pending_grab_max < s_forge_controls_ui.pending_grab_min + 1.0f)
+					s_forge_controls_ui.pending_grab_max = s_forge_controls_ui.pending_grab_min + 1.0f;
+				return TRUE;
+			}
 			s_forge_controls_ui.slot = 1;
 			return TRUE;
 		}
@@ -2177,6 +2235,30 @@ boolean forge_controls_menu_event(
 				s_forge_controls_ui.pending_fly_speed += 0.25f;
 				if (s_forge_controls_ui.pending_fly_speed > 2.50f)
 					s_forge_controls_ui.pending_fly_speed = 0.25f;
+				return TRUE;
+			}
+			if (row_idx == 2)
+			{
+				s_forge_controls_ui.pending_hold_to_delete = !s_forge_controls_ui.pending_hold_to_delete;
+				return TRUE;
+			}
+			if (row_idx == 3)
+			{
+				s_forge_controls_ui.pending_held_facing = !s_forge_controls_ui.pending_held_facing;
+				return TRUE;
+			}
+			if (row_idx == 4)
+			{
+				s_forge_controls_ui.pending_grab_min += 0.5f;
+				if (s_forge_controls_ui.pending_grab_min > 8.0f || s_forge_controls_ui.pending_grab_min > s_forge_controls_ui.pending_grab_max - 1.0f)
+					s_forge_controls_ui.pending_grab_min = 0.5f;
+				return TRUE;
+			}
+			if (row_idx == 5)
+			{
+				s_forge_controls_ui.pending_grab_max += 2.5f;
+				if (s_forge_controls_ui.pending_grab_max > 60.0f)
+					s_forge_controls_ui.pending_grab_max = (s_forge_controls_ui.pending_grab_min + 1.0f > 6.0f) ? (s_forge_controls_ui.pending_grab_min + 1.0f) : 6.0f;
 				return TRUE;
 			}
 		}
@@ -2359,17 +2441,51 @@ static void forge_controls_menu_update(struct forge_widget_instance *list)
 		}
 		else if (group == 5)
 		{
-			if (idx == 0 || idx == 1)
+			if (idx >= 0 && idx <= 5)
 			{
-				int pct = (int)((idx == 0 ? s_forge_controls_ui.pending_look_sens : s_forge_controls_ui.pending_fly_speed) * 100.0f + 0.5f);
+				char raw_val[48];
+				char const *row_title = "";
+				char const *row_hint = "LEFT / RIGHT";
+				if (idx == 0)
+				{
+					int pct = (int)(s_forge_controls_ui.pending_look_sens * 100.0f + 0.5f);
+					row_title = "PAD LOOK SENS";
+					snprintf(raw_val, sizeof(raw_val), "%d%%", pct);
+				}
+				else if (idx == 1)
+				{
+					int pct = (int)(s_forge_controls_ui.pending_fly_speed * 100.0f + 0.5f);
+					row_title = "PAD FLY SPEED";
+					snprintf(raw_val, sizeof(raw_val), "%d%%", pct);
+				}
+				else if (idx == 2)
+				{
+					row_title = "HOLD TO DELETE";
+					snprintf(raw_val, sizeof(raw_val), "%s", s_forge_controls_ui.pending_hold_to_delete ? "ON (0.5S)" : "OFF");
+				}
+				else if (idx == 3)
+				{
+					row_title = "HELD FACING";
+					snprintf(raw_val, sizeof(raw_val), "%s", s_forge_controls_ui.pending_held_facing ? "FOLLOW YAW" : "KEEP ROT");
+				}
+				else if (idx == 4)
+				{
+					row_title = "GRAB MIN RANGE";
+					snprintf(raw_val, sizeof(raw_val), "%.1fM", s_forge_controls_ui.pending_grab_min);
+				}
+				else
+				{
+					row_title = "GRAB MAX RANGE";
+					snprintf(raw_val, sizeof(raw_val), "%.1fM", s_forge_controls_ui.pending_grab_max);
+				}
 				row->visible = TRUE;
 				row->vertical_offset = (short)(103 + idx * 30);
-				fw_text_set_ascii(lbl_w, (idx == 0) ? "PAD LOOK SENS" : "PAD FLY SPEED");
+				fw_text_set_ascii(lbl_w, row_title);
 				if (row == focused_row)
-					snprintf(col0, sizeof(col0), "< %d%% >", pct);
+					snprintf(col0, sizeof(col0), "< %s >", raw_val);
 				else
-					snprintf(col0, sizeof(col0), "%d%%", pct);
-				snprintf(col1, sizeof(col1), "LEFT / RIGHT");
+					snprintf(col0, sizeof(col0), "%s", raw_val);
+				snprintf(col1, sizeof(col1), "%s", row_hint);
 				fw_text_set_ascii(bind0_w, col0);
 				fw_text_set_ascii(bind1_w, col1);
 			}
@@ -3429,6 +3545,7 @@ void menu_tags_loaded(char const *map_name)
 	{
 		forge_reset_transient_session_state(0);
 		forge_set_pending_sidecar_leaf(NULL);
+		forge_prespawn_reset();
 		g_forge_session_enabled = 0;
 		g_forge.mode = _forge_mode_play;
 		g_forge.active_modal = _forge_modal_none;
@@ -3438,6 +3555,7 @@ void menu_tags_loaded(char const *map_name)
 	{
 		forge_sync_session_enabled_from_network();
 		forge_reset_transient_session_state(1);
+		forge_prespawn_load_for_map(map_name);
 		snprintf(g_last_forge_map_name, sizeof(g_last_forge_map_name), "%s", forge_get_active_map_name());
 	}
 
