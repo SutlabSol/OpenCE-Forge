@@ -17,6 +17,9 @@
   icons and the in-engine spawn, teleporter, hill, flag, oddball and race
   marker meshes): by Mota-Lev (`port/assets/menus/port_svg`,
   `port/assets/menus/ce/port`, `port/linux/game/forge_marker_ftags_embed.h`).
+- **The main menu's Halo logo**: NinjaMilez's own vector redraw, rendered
+  with their own renderer, its surface texture traced from reference
+  imagery (`port/assets/menus/svg/shell/main_menu/halo_logo.png`).
 
 ## Third-party art
 
