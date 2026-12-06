@@ -458,6 +458,7 @@ static char const *const port_game_data_input_names[] =
 	"port map vote update",
 	/* (HDR Calibration's patterns, drawn by the renderer) */
 	"port hdr calibration",
+	"port shadow rows",
 	/* (GAMEMODE selection screen: menu_functions.c) */
 	"gamemode menu update", "mp type screen update",
 };
