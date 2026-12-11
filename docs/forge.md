@@ -1,4 +1,4 @@
-# Forge (`v2.15.2`, network protocol `0x4636`)
+# Forge (`v2.15.3`, network protocol `0x4636`)
 
 Multiplayer > **Forge** opens an in-game 3D map editor on any Xbox (`v5`),
 Custom Edition (`v609`) or MCC (`v13`) multiplayer map. Players can build alone

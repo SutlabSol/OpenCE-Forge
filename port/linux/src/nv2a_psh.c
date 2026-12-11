@@ -374,6 +374,23 @@ static void sample(struct xgpu_text *text, const struct nv2a_pixel_shader_key *k
 	}
 }
 
+/* The effect's ordinary tint multiplies t0.rgb by v1.rgb, then optionally
+	by the fog factor. Its final combiner copies that product. Other combiners
+	can add colour even in black parts of the primary map. */
+static BOOL black_zsprite_adds_nothing(const struct nv2a_pixel_shader_key *key)
+{
+	const DWORD *state = key->combiner_state;
+	int count = state[D3DRS_PSCOMBINERCOUNT] & 0xff;
+
+	return key->additive_zsprite && key->sampler_type[1] == _xgpu_sampler_2d &&
+		!key->modern_shadow && !key->alpha_kill[0] && !key->alpha_test_samples &&
+		state[D3DRS_PSFINALCOMBINERINPUTSABCD] == 0x0000000c &&
+		state[D3DRS_PSRGBINPUTS0] == 0x08050000 && state[D3DRS_PSRGBOUTPUTS0] == 0xc0 &&
+		(count == 1 || (count == 2 && state[D3DRS_PSRGBINPUTS0 + 1] == 0x0c140000 &&
+			state[D3DRS_PSRGBOUTPUTS0 + 1] == 0xc00)) &&
+		!*config_string("debug.gpu_debug_expression") && !config_boolean("debug.gpu_debug_flat");
+}
+
 static void texture_stage(struct xgpu_text *text, const struct nv2a_pixel_shader_key *key, int stage)
 {
 	const DWORD *state = key->combiner_state;
@@ -390,6 +407,17 @@ static void texture_stage(struct xgpu_text *text, const struct nv2a_pixel_shader
 	{
 	case _mode_project2d:
 	case _mode_project3d:
+		if (stage == 1 && black_zsprite_adds_nothing(key))
+		{
+			/* The neighbouring fragments may discard. Take the gradients
+			before that decision so the depth map retains its mip level. */
+			xgpu_text_append(text,
+				"\tvec2 depth_uv = (xT1.xy / (xT1.w != 0.0 ? xT1.w : 1.0)) * texture_scale[1].xy;\n"
+				"\tvec2 dx = dFdx(depth_uv), dy = dFdy(depth_uv);\n"
+				"\tif (all(equal(t0.rgb, vec3(0.0)))) discard;\n"
+				"\tt1 = textureGrad(tex1, depth_uv, dx, dy);\n");
+			break;
+		}
 		snprintf(coordinates, sizeof(coordinates), "vec4(xT%d.xyz / (xT%d.w != 0.0 ? xT%d.w : 1.0), 1.0)", stage, stage, stage);
 		xgpu_text_append(text, "\tt%d = ", stage);
 		sample(text, key, stage, coordinates);
@@ -600,16 +628,18 @@ static void model_lighting(struct xgpu_text *text, BOOL point_lights, BOOL plasm
 		vertices' normals have, as the programs light by it unnormalized
 		(shorter than 1 on some models: the first-person weapons) */
 		"\tvec3 n = xWorldNormal.xyz * (xWorldNormal.w * inversesqrt(max(dot(xWorldNormal.xyz, xWorldNormal.xyz), 1.0e-24)));\n"
+		"%s"
 		/* the ambient light, the first distant light, which also lights the
 		back by the translucency, and the second */
 		"\tfloat facing = dot(n, -model_lights[7].xyz);\n"
 		"\tvec3 light = model_lights[11].xyz + max(max(facing, -facing * model_lights[0].z), 0.0) * model_lights[8].xyz%s +\n"
 		"\t\tmax(dot(n, -model_lights[9].xyz), 0.0) * model_lights[10].xyz%s;\n",
 		XGPU_MODEL_LIGHT_COUNT, (point_lights || modern_shadow) ? "in vec3 xWorldPosition;\n" : "",
-		modern_shadow ? " * modern_environment_visibility(0,xWorldPosition)" : "",
-		modern_shadow ? " * modern_environment_visibility(1,xWorldPosition)" : "");
+		modern_shadow ? "\tvec4 sunlight = sun_light(xWorldPosition,n,false,0.);\n" : "",
+		modern_shadow ? " * modern_environment_visibility(0,xWorldPosition) * (1.-sunlight.a)" : "",
+		modern_shadow ? " * modern_environment_visibility(1,xWorldPosition) * (1.-sunlight.a)" : "");
 	if (modern_shadow == 5) xgpu_text_append(text,"\tlight *= fixture_visibility(xWorldPosition,n,false);\n");
-	if (modern_shadow) xgpu_text_append(text,"\tlight += sun_light(xWorldPosition,n,false,0.).rgb;\n");
+	if (modern_shadow) xgpu_text_append(text,"\tlight += sunlight.rgb;\n");
 	/* each point light: its position and 1 / radius squared, its cone's axis
 	and falloff scale, its color and falloff offset */
 	for (light = 0; point_lights && light < 2; light++)
@@ -704,6 +734,20 @@ char *nv2a_pixel_shader_to_glsl(const struct nv2a_pixel_shader_key *key)
 	int stage;
 
 #ifndef HALO_GLES
+	if (key->count_samples)
+	{
+		/* Two triangles per rectangle. Sample-frequency shading keeps an
+		   MSAA pixel with only some samples passing from being counted whole. */
+		xgpu_text_append(&text,
+			SHADER_VERSION
+			"layout(early_fragment_tests) in;\n"
+			"layout(std430, binding=0) buffer FlareVisibility { uint counts[]; };\n"
+			"void main() {\n");
+		if (key->count_samples == 2)
+			xgpu_text_append(&text, "  if ((gl_SampleMaskIn[0] & (1 << gl_SampleID)) != 0)\n");
+		xgpu_text_append(&text, "    atomicAdd(counts[gl_PrimitiveID / 2], 1u);\n}\n");
+		return text.buffer;
+	}
 	normalized = *key;
 	/* A diagnostic expression may explicitly inspect an otherwise dead register. */
 	if (!*config_string("debug.gpu_debug_expression"))

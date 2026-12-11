@@ -57,6 +57,7 @@ and sidecar map state persistence.
 #include <stdarg.h>
 
 #include "forge_engine.h"
+#include "forge_sidecar.h"
 
 boolean tag_index_is_group(long tag_index, tag group_tag);
 
@@ -2753,7 +2754,7 @@ static void build_hw_part_from_arrays(
 	forge_track_tb(&dst_part->triangle_buffer);
 }
 
-static long append_runtime_tag_instance(
+long forge_append_runtime_tag_instance(
 	long group_tag,
 	long parent0,
 	long parent1,
@@ -4108,7 +4109,7 @@ static long load_native_xbox_tag_from_source(
 		{
 			snprintf(reg_name, sizeof(reg_name), "%s", tname);
 		}
-		cl.runtime_handles[abs_idx] = append_runtime_tag_instance(
+		cl.runtime_handles[abs_idx] = forge_append_runtime_tag_instance(
 			(long)reg_grp,
 			schema->parent_group_tags[0] ? (long)schema->parent_group_tags[0] : (long)p0,
 			schema->parent_group_tags[1] ? (long)schema->parent_group_tags[1] : (long)p1,
@@ -4960,56 +4961,7 @@ int forge_has_pending_or_active_sidecar(void)
 
 static int forge_write_sidecar_state_file(char const *leaf);
 
-int forge_validate_map_leaf(char const *leaf)
-{
-	static char const *const reserved_names[22] = {
-		"CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-	};
-	char stem[64];
-	size_t len;
-	size_t stem_len;
-	size_t i;
-
-	if (!leaf || !leaf[0])
-		return 0;
-	len = strlen(leaf);
-	if (len >= 64u)
-		return 0;
-	if (leaf[0] == ' ' || leaf[0] == '.' || leaf[len - 1u] == ' ' || leaf[len - 1u] == '.')
-		return 0;
-
-	for (i = 0; i < len; i++)
-	{
-		unsigned char c = (unsigned char)leaf[i];
-		if (c < 0x20u || c == 0x7Fu)
-			return 0;
-		if (c == '/' || c == '\\' || c == ':' || c == '*' ||
-			c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-		{
-			return 0;
-		}
-		if (c == '.' && i + 1u < len && leaf[i + 1u] == '.')
-			return 0;
-	}
-
-	stem_len = 0;
-	while (stem_len < len && leaf[stem_len] != '.' && stem_len < sizeof(stem) - 1u)
-	{
-		stem[stem_len] = leaf[stem_len];
-		stem_len++;
-	}
-	stem[stem_len] = '\0';
-	for (i = 0; i < sizeof(reserved_names) / sizeof(reserved_names[0]); i++)
-	{
-		if (_stricmp(stem, reserved_names[i]) == 0)
-			return 0;
-	}
-	return 1;
-}
-
-uint32_t forge_crc32_skip_cr(void const *data, size_t len)
+static uint32_t forge_crc32_skip_cr(void const *data, size_t len)
 {
 	unsigned char const *bytes = (unsigned char const *)data;
 	uint32_t crc = 0xFFFFFFFFu;
@@ -5033,85 +4985,6 @@ uint32_t forge_crc32_skip_cr(void const *data, size_t len)
 		}
 	}
 	return crc ^ 0xFFFFFFFFu;
-}
-
-static int parse_hex_u32_exact8(char const *str, uint32_t *out_val)
-{
-	uint32_t v = 0;
-	int i;
-
-	if (!str || !out_val)
-		return 0;
-	while (*str == ' ' || *str == '\t')
-		str++;
-	for (i = 0; i < 8; i++)
-	{
-		unsigned char c = (unsigned char)str[i];
-		uint32_t nib;
-		if (c >= '0' && c <= '9')
-			nib = (uint32_t)(c - '0');
-		else if (c >= 'a' && c <= 'f')
-			nib = (uint32_t)(10 + (c - 'a'));
-		else if (c >= 'A' && c <= 'F')
-			nib = (uint32_t)(10 + (c - 'A'));
-		else
-			return 0;
-		v = (v << 4) | nib;
-	}
-	if (str[8] != '\0' && str[8] != ' ' && str[8] != '\t')
-		return 0;
-	*out_val = v;
-	return 1;
-}
-
-int forge_sidecar_verify_checksum(char const *text_buf, size_t text_len)
-{
-	char const *cur;
-	char const *end;
-	char const *state_start = NULL;
-	int has_checksum = 0;
-	uint32_t expected_crc = 0;
-
-	if (!text_buf || text_len == 0)
-		return 0;
-	cur = text_buf;
-	end = text_buf + text_len;
-
-	while (cur < end)
-	{
-		char const *line_start = cur;
-		size_t len = 0;
-		char line[256];
-
-		while (cur + len < end && cur[len] != '\r' && cur[len] != '\n')
-			len++;
-		cur += len;
-		while (cur < end && (*cur == '\r' || *cur == '\n'))
-			cur++;
-
-		if (len >= sizeof(line))
-			len = sizeof(line) - 1u;
-		memcpy(line, line_start, len);
-		line[len] = '\0';
-
-		if (strcmp(line, "[ForgeState]") == 0)
-		{
-			state_start = line_start;
-			break;
-		}
-		if (strncmp(line, "Checksum=", 9) == 0)
-		{
-			if (!parse_hex_u32_exact8(line + 9, &expected_crc))
-				return 0;
-			has_checksum = 1;
-		}
-	}
-
-	if (!has_checksum)
-		return 1;
-	if (!state_start)
-		return 0;
-	return forge_crc32_skip_cr(state_start, (size_t)(end - state_start)) == expected_crc;
 }
 
 static int forge_is_finite_float(float v)
@@ -5419,7 +5292,7 @@ int forge_should_skip_scenario_object(
 	int m_i;
 	int i;
 
-	if (!s_prespawn_active || !scenario_object || !palette)
+	if (!forge_runtime_owns_sidecar() || !s_prespawn_active || !scenario_object || !palette)
 		return 0;
 	scen = global_scenario_try_and_get();
 	if (!scen)
@@ -5512,6 +5385,35 @@ int forge_prespawn_should_skip_netgame_equipment(
 		}
 	}
 	return 0;
+}
+
+int forge_runtime_owns_sidecar(void)
+{
+	return (g_forge_session_enabled || forge_is_multiplayer_session() || halo_server_mode() || forge_has_pending_or_active_sidecar()) ? 1 : 0;
+}
+
+int forge_runtime_uses_team_starts(void)
+{
+	if (!forge_runtime_owns_sidecar())
+		return 0;
+	return (g_forge.edit_state.player_spawn_count > 0 || s_prespawn_active) ? 1 : 0;
+}
+
+int forge_prespawn_should_skip_netgame_equipment_index(long equipment_block_index)
+{
+	struct scenario *scen;
+	real_point3d const *pos = NULL;
+
+	if (!forge_runtime_owns_sidecar())
+		return 0;
+	scen = global_scenario_try_and_get();
+	if (scen && equipment_block_index >= 0 && equipment_block_index < scen->netgame_equipment.count)
+	{
+		struct scenario_netgame_equipment const *eq = TAG_BLOCK_GET_ELEMENT(
+			&scen->netgame_equipment, equipment_block_index, struct scenario_netgame_equipment);
+		pos = &eq->position;
+	}
+	return forge_prespawn_should_skip_netgame_equipment(equipment_block_index, pos);
 }
 
 static int does_custom_map_file_exist(char const *leaf)
@@ -7164,7 +7066,7 @@ static long get_or_create_translucent_marker_shader(int color_preset, int is_hig
 			return NONE;
 		bgrp->bitmaps.count = 1;
 		bgrp->bitmaps.address = bmp;
-		bitm_idx = append_runtime_tag_instance('bitm', NONE, NONE, bitm_name, bgrp);
+		bitm_idx = forge_append_runtime_tag_instance('bitm', NONE, NONE, bitm_name, bgrp);
 		if (bitm_idx == NONE)
 			return NONE;
 	}
@@ -7213,7 +7115,7 @@ static long get_or_create_translucent_marker_shader(int color_preset, int is_hig
 	*(float *)(soso_def + 0x154) = 0.0f;
 	*(int32_t *)(soso_def + 0x170) = NONE;
 
-	return append_runtime_tag_instance('soso', 'shdr', NONE, shdr_name, soso_def);
+	return forge_append_runtime_tag_instance('soso', 'shdr', NONE, shdr_name, soso_def);
 }
 
 struct forge_proc_mesh_builder

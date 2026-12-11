@@ -29,6 +29,7 @@ def generated(fault=None):
         function(rt, "forge_donor_budget_try_reserve"),
         function(rt, "forge_is_dynamic_donor_tag_index"),
         function(rt, "forge_flyable_lift_compute"),
+        function(rt, "forge_append_runtime_tag_instance"),
     ])
     if fault:
         code = mutated(code, *fault)
@@ -46,6 +47,7 @@ def generated(fault=None):
         "donor_budget",
         "donor_tag_gate",
         "flyable_lift",
+        "pause_donor_tag_table",
     ],
 )
 def test_case(case):
@@ -63,6 +65,7 @@ def test_case(case):
     (("req_bytes > limit || *io_used > limit - req_bytes", "0"), "donor_budget"),
     (("(abs_idx >= base_count) ? 1 : 0", "(abs_idx >= 0u) ? 1 : 0"), "donor_tag_gate"),
     (("TEST_FLAG(veh_flags, 3)", "0"), "flyable_lift"),
+    (("s_dyn_tags.saved_base_instances = instances;", "s_dyn_tags.saved_base_instances = NULL;"), "pause_donor_tag_table"),
 ])
 def test_negative_control(fault, case):
     status, output = run(build("forge_xbox_cache", generated(fault)), case)

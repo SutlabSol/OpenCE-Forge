@@ -81,12 +81,58 @@ struct effect_definition
 
 static struct forge_cache_file_tag_instance g_mock_tags[16];
 static long g_mock_tag_count = 0;
+static void *g_active_tag_ptr = g_mock_tags;
 
 static void *cache_files_tag_instances(long *count)
 {
 	if (count)
 		*count = g_mock_tag_count;
-	return g_mock_tags;
+	return g_active_tag_ptr;
+}
+
+static void cache_files_set_tag_instances(void *instances, long count)
+{
+	g_active_tag_ptr = instances;
+	g_mock_tag_count = count;
+}
+
+static void *g_test_heap_ptrs[64];
+static int g_test_heap_count = 0;
+
+static void *forge_session_calloc(size_t sz)
+{
+	void *p = calloc(1, sz);
+	if (p && g_test_heap_count < 64)
+		g_test_heap_ptrs[g_test_heap_count++] = p;
+	return p;
+}
+
+static struct
+{
+	void *saved_base_instances;
+	long saved_base_count;
+	void *allocated_instances;
+	long allocated_capacity;
+} s_dyn_tags;
+
+static void forge_test_unload_cleanup(void)
+{
+	int i;
+	if (s_dyn_tags.saved_base_instances)
+	{
+		cache_files_set_tag_instances(s_dyn_tags.saved_base_instances, s_dyn_tags.saved_base_count);
+		s_dyn_tags.saved_base_instances = NULL;
+		s_dyn_tags.saved_base_count = 0;
+	}
+	if (s_dyn_tags.allocated_instances)
+	{
+		free(s_dyn_tags.allocated_instances);
+		s_dyn_tags.allocated_instances = NULL;
+	}
+	s_dyn_tags.allocated_capacity = 0;
+	for (i = 0; i < g_test_heap_count; i++)
+		free(g_test_heap_ptrs[i]);
+	g_test_heap_count = 0;
 }
 
 #ifndef DATUM_INDEX_TO_ABSOLUTE_INDEX
@@ -268,6 +314,38 @@ int main(int argc, char **argv)
 			"climb flag boosted to 1.15f");
 		CHECK(forge_flyable_lift_compute(1, 1.0f, 0u, 0.75f) == 0.77f,
 			"neutral hover lifted slightly above 0.75f");
+	}
+	else CASE("pause_donor_tag_table")
+	{
+		int dummy_def = 1;
+		long ustr_t, btn_t, donor_t, extra_t;
+
+		memset(g_mock_tags, 0, sizeof(g_mock_tags));
+		g_mock_tags[0].tag_index = (long)0xE1740000;
+		g_mock_tags[1].tag_index = (long)0xE1750001;
+		g_active_tag_ptr = g_mock_tags;
+		g_mock_tag_count = 2;
+		memset(&s_dyn_tags, 0, sizeof(s_dyn_tags));
+		g_test_heap_count = 0;
+
+		/* Append pause buttons first, then runtime donor tags (reproducing Forge -> Standard transition) */
+		ustr_t = forge_append_runtime_tag_instance('ustr', NONE, NONE, "pc\\pause\\save_forge_button text", &dummy_def);
+		btn_t = forge_append_runtime_tag_instance('DeLa', NONE, NONE, "pc\\pause\\save_forge_button", &dummy_def);
+		donor_t = forge_append_runtime_tag_instance('vehi', NONE, NONE, "vehicles\\wraith\\wraith", &dummy_def);
+		extra_t = forge_append_runtime_tag_instance('soso', NONE, NONE, "vehicles\\wraith\\shaders\\hull", &dummy_def);
+
+		CHECK(ustr_t != NONE && btn_t != NONE && donor_t != NONE && extra_t != NONE,
+			"mixed pause button + donor tag appends succeed");
+		CHECK(g_mock_tag_count == 6 && g_active_tag_ptr == s_dyn_tags.allocated_instances,
+			"tag table points to single unified allocation");
+		CHECK(s_dyn_tags.saved_base_instances == g_mock_tags && s_dyn_tags.saved_base_count == 2,
+			"saved_base_instances remains exact stock table");
+
+		forge_test_unload_cleanup();
+		CHECK(g_active_tag_ptr == g_mock_tags && g_mock_tag_count == 2,
+			"unload restores original stock tag table without dangling pointer");
+		CHECK(s_dyn_tags.allocated_instances == NULL && g_test_heap_count == 0,
+			"unload frees unified allocation and tracked tag names");
 	}
 	return 0;
 }

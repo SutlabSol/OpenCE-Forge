@@ -1,4 +1,4 @@
-"""Sidecar `.txt` validation, checksum, `.prev` fallback/rotation, and summary parsing."""
+"""Sidecar `.txt` map summary parsing and gametype detection (custom_edition_maps.c)."""
 import sys
 from pathlib import Path
 
@@ -14,13 +14,15 @@ def generated(fault=None):
 
     fhb = read("port/linux/game/forge_cache_builder.h")
     types = "\n".join([
-        "#define FORGE_TAG_PATH_MAX 256",
-        "#define FORGE_MAX_DEFAULT_OBJECT_EDITS 256",
+        "#define FORGE_SIDECAR_PHYSICS_COUNT 3",
+        f"#define FORGE_TAG_PATH_MAX 256",
+        f"#define FORGE_MAX_DEFAULT_OBJECT_EDITS 256",
         enum_with(fhb, "FORGE_SCEN_CAT_NONE"),
+        structure(fhb, "forge_default_object_edit"),
     ])
 
-    rt = read("port/linux/game/forge_runtime_tags.c")
-    types += "\n" + structure(rt, "forge_prespawn_delete_rec") + "\n"
+    fs = read("port/linux/game/forge_sidecar.c")
+    types += "\n" + structure(fs, "forge_sidecar_tag_instance") + "\n" + structure(fs, "forge_sidecar_spawn") + "\n" + structure(fs, "forge_sidecar_netgame_flag") + "\n"
 
     fn_names = [
         "forge_validate_map_leaf",
@@ -31,29 +33,44 @@ def generated(fault=None):
         "forge_valid_coord",
         "forge_valid_angle",
         "forge_clamp_int",
-        "forge_read_sidecar_file_buf",
-        "forge_load_verified_sidecar_with_fallback",
-        "forge_prespawn_parse_buffer",
-        "forge_atomic_write_txt_with_prev",
+        "forge_sidecar_parse_object_line",
+        "forge_sidecar_parse_default_edit_line",
+        "forge_sidecar_parse_spawn_line",
+        "forge_sidecar_parse_flag_line",
+        "forge_sidecar_parse_prespawn_data",
+        "read_entire_text_file",
+        "load_verified_sidecar_for_leaf",
     ]
-    rt_code = "\n".join(function(rt, name) for name in fn_names)
+    sidecar_code = "\n".join(function(fs, name) for name in fn_names)
+
+    functions = ("is_object_group_tag", "resolve_active_map_object_tag", "forge_edit_matches_tag", "leaf_from_path",
+                 "sidecar_read_base_map", "find_mp_level_index", "forge_edit_is_equipment", "equipment_edit_index",
+                 "forge_sidecar_local", "forge_sidecar_clear_selection", "forge_sidecar_choose_multiplayer_map",
+                 "apply_scenario_spawns", "apply_scenario_netgame_flags", "forge_sidecar_uses_team_starts",
+                 "forge_sidecar_prepare_map", "forge_sidecar_dispose_map",
+                 "forge_sidecar_should_skip_netgame_equipment_spawn")
+    round_code = "\n".join(function(fs, name) for name in functions)
+    round_code += "\n" + function(read("port/linux/game/menu_functions.c"), "lobby_browser_valid_games")
+
+    round_code += "\n" + function(read("source/effects/particle_systems.c"), "particle_system_orphan")
 
     if fault:
         if fault[0] in code:
             code = mutated(code, *fault)
         else:
-            rt_code = mutated(rt_code, *fault)
+            sidecar_code = mutated(sidecar_code, *fault)
     return (
         ("under_test.inc", code),
+        ("round.inc", round_code),
         ("sidecar_types.inc", types),
-        ("sidecar_under_test.inc", rt_code),
+        ("sidecar_under_test.inc", sidecar_code),
     )
 
 
 @pytest.mark.parametrize("case", [
     "basic", "modes", "sp_default", "invalid",
-    "leaf_validation", "finite_and_clamp", "checksum_and_prev",
-    "prespawn_index_and_clear", "atomic_write_prev",
+    "leaf_validation", "finite_and_clamp", "checksum_and_prev", "prespawn_index_and_clear", "local_round",
+    "tag_identity", "orphan_particles", "installed_sidecar",
 ])
 def test_case(case):
     status, output = run(build("forge_sidecar", generated()), case)
@@ -69,7 +86,6 @@ def test_case(case):
     (('return forge_is_finite_float(v) && v >= -50000.0f && v <= 50000.0f;', 'return 1;'), 'finite_and_clamp'),
     (('return forge_crc32_skip_cr(state_start, (size_t)(end - state_start)) == expected_crc;', 'return 1;'), 'checksum_and_prev'),
     (('if (strcmp(line, "ClearStockObjects=1") == 0)', 'if (0)'), 'prespawn_index_and_clear'),
-    (('if (simulate_write_fail ||', 'if (0 ||'), 'atomic_write_prev'),
 ])
 def test_negative_control(fault, case):
     status, output = run(build("forge_sidecar", generated(fault)), case)

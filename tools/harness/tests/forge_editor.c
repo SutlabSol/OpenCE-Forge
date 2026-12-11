@@ -149,5 +149,39 @@ int main(int argc, char **argv)
 		CHECK(forge_hold_to_delete_tick(1, 1, 0, 0.25f, &timer, &fired) == 1, "0.55s >= 0.50s fires");
 		CHECK(forge_hold_to_delete_tick(1, 1, 0, 0.25f, &timer, &fired) == 0, "latches after firing once");
 	}
+	else CASE("tag_table_and_limits")
+	{
+		struct forge_tag_inst base_tags[4];
+		void *cur_ptr = NULL;
+		long cur_cnt = 0;
+		long idx0, idx1;
+		int dummy_def = 0x1234;
+
+		CHECK(FORGE_MAX_PLACED_OBJECTS == FORGE_MAX_LIVE_INSTANCES,
+			"placed_objects capacity must match live_instances capacity (1024)");
+
+		memset(base_tags, 0, sizeof(base_tags));
+		base_tags[0].tag_index = (long)0xE1740000;
+		base_tags[1].tag_index = (long)0xE1750001;
+		base_tags[2].tag_index = (long)0xE1760002;
+		base_tags[3].tag_index = (long)0xE1770003;
+		s_test_tag_instances = base_tags;
+		s_test_tag_count = 4;
+
+		idx0 = forge_append_runtime_tag_instance('ustr', NONE, NONE, "pc\\pause\\save_forge_button text", &dummy_def);
+		idx1 = forge_append_runtime_tag_instance('DeLa', NONE, NONE, "pc\\pause\\save_forge_button", &dummy_def);
+		CHECK(idx0 != NONE && idx1 != NONE && s_test_tag_count == 6,
+			"unified tag append must grow tag table cleanly");
+		CHECK(s_dyn_tags.saved_base_instances == base_tags && s_dyn_tags.saved_base_count == 4,
+			"saved_base_instances must preserve original base table");
+
+		cur_ptr = cache_files_tag_instances(&cur_cnt);
+		CHECK(cur_ptr != base_tags && cur_cnt == 6, "active table must point to grown allocation before unload");
+		forge_runtime_on_map_unload_test_table();
+		CHECK(s_test_tag_instances == base_tags && s_test_tag_count == 4,
+			"map unload must restore base tag instances without dangling pointers");
+		CHECK(s_dyn_tags.allocated_instances == NULL && s_test_heap_count == 0,
+			"map unload must free dynamic tag arrays and tracked names");
+	}
 	return 0;
 }

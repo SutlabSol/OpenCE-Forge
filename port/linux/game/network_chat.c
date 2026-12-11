@@ -24,8 +24,10 @@ the last CHAT_MAXIMUM_LINES. Where the touch controls hold the bottom left
 left under the weapon's panel, the newest highest, at the font's own size. Each local player's view shows the lines that
 player hears; the first local player types, and their view shows the line
 being typed (its end, when it is wider than the column). No line is typed or
-shown in a menu, a cinematic, or while the HUD is hidden, and the lines of a
-game are let go when the next starts.
+shown in a menu, a cinematic, or while the HUD is hidden (in network co-op,
+only in a menu: the players talk through the cinematics, the lines clear of
+the letterbox's bars), and the lines of a game are let go when the next
+starts.
 
 A client sends its line to the host (_distributed_message_chat_up,
 reliably), which takes it only from the client's own stream, from one of
@@ -65,6 +67,12 @@ mutes.
 A dedicated server takes a player's "!switch" or "!team" (the whole line)
 as their asking to change teams (server_team_switch.c): the line is sent on
 to no one, and the host's notices say what came of it.
+
+A dedicated server's OP (server_commands.c) is a player who said "!op <code>",
+a line sent on to no one: that player alone, not another on their machine. An OP's lines are their own, "[OP] " before the
+text ("Guven: [OP] hello"), heard on their channel and muted as anyone's; the
+host refuses the line of a player who is no OP and whose name has "[OP]" in it
+or whose line starts with it.
 */
 
 #include "controller_remap.h"
@@ -93,6 +101,7 @@ to no one, and the host's notices say what came of it.
 #include "network_votekick.h"
 #include "network_voice.h"
 #include "network_chat.h"
+#include "network_coop.h"
 #include "text_filter.h"
 #include "halo_keyboard.h"
 #include "server_director.h"
@@ -1418,6 +1427,66 @@ static void chat_send_to_clients(
 		distributed_send_to_machine_reliably(machine_indices[index], message, type, 1, size);
 }
 
+/* whether a name claims to be an OP's: "[op]" in it, in either case */
+static boolean chat_name_claims_op(
+	char const *name)
+{
+	static char const claim[] = "[op]";
+	long index;
+
+	for (index = 0; name[index]; index++)
+	{
+		long matched = 0;
+
+		while (claim[matched] && chat_lower(name[index + matched]) == claim[matched])
+			matched++;
+		if (!claim[matched])
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* whether a line claims to be an OP's: "[op]" at its start (after spaces),
+in either case */
+static boolean chat_text_claims_op(
+	char const *text)
+{
+	static char const claim[] = "[op]";
+	long matched = 0;
+
+	while (*text == ' ')
+		text++;
+	while (claim[matched] && chat_lower(text[matched]) == claim[matched])
+		matched++;
+	return !claim[matched];
+}
+
+/* an OP's line with the tag before it: "[OP] hello", into line of size bytes;
+how much of the text it took (a long one, cut at a space if it can be, goes
+on in the next) */
+static long chat_op_line(
+	char *line,
+	long size,
+	char const *text)
+{
+	long used = snprintf(line, (size_t)size, "[OP] ");
+	long room = size - 1 - used;
+	long taken = (long)strlen(text);
+
+	if (taken > room)
+	{
+		for (taken = room; taken > 0 && text[taken] != ' '; taken--)
+		{
+		}
+		if (taken == 0)
+			taken = room;
+	}
+	snprintf(line + used, (size_t)(room + 1), "%.*s", (int)taken, text);
+	while (text[taken] == ' ')
+		taken++;
+	return taken;
+}
+
 /* (the host) a player's line, sent on to every machine that hears it (and
 the sender's) and shown here if a player of this machine's hears it or said
 it */
@@ -1436,6 +1505,8 @@ static void chat_host_send(
 	short local_player_index;
 	byte flags;
 	boolean host_name;
+	boolean op;
+	char const *rest = text;
 
 	if (!sender || sender->quit_out_of_game)
 		return;
@@ -1445,42 +1516,58 @@ static void chat_host_send(
 	if (host_name)
 		flags |= (byte)FLAG(_chat_line_host_bit);
 	server_event_chat(player_index, channel, text);
-	chat_message_new(&message, player_index, flags, text);
-	for (index = 0; index < count; index++)
+	/* (the player's own: not another's on their machine) */
+	op = server_commands_player_is_op(sender->network_player_data.machine_index, sender->network_player_data.controller_index);
+	do
 	{
-		struct data_iterator iterator;
-		struct player_datum *player;
-		boolean hears = distributed_machine_has_player(machine_indices[index], player_index);
+		char line[CHAT_TEXT_SIZE];
+		char const *said = text;
 
-		data_iterator_new(&iterator, player_data);
-		while (!hears && (player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		/* (an OP's: their own line still, the tag before its text, so that
+		it is heard on its channel and muted as anyone's) */
+		if (op)
 		{
-			hears = !player->quit_out_of_game &&
-				distributed_machine_has_player(machine_indices[index],
-					(short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)) &&
-				chat_hears(channel, has_teams, sender->team_index, player->team_index, sender_vehicle,
-					chat_player_vehicle(player));
+			rest += chat_op_line(line, sizeof(line), rest);
+			said = line;
 		}
-		if (hears)
+		chat_message_new(&message, player_index, flags, said);
+		for (index = 0; index < count; index++)
 		{
-			distributed_send_to_machine_reliably(machine_indices[index], &message, _distributed_message_chat_down, 1,
-				(word)sizeof(message));
+			struct data_iterator iterator;
+			struct player_datum *player;
+			boolean hears = distributed_machine_has_player(machine_indices[index], player_index);
+
+			data_iterator_new(&iterator, player_data);
+			while (!hears && (player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+			{
+				hears = !player->quit_out_of_game &&
+					distributed_machine_has_player(machine_indices[index],
+						(short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)) &&
+					chat_hears(channel, has_teams, sender->team_index, player->team_index, sender_vehicle,
+						chat_player_vehicle(player));
+			}
+			if (hears)
+			{
+				distributed_send_to_machine_reliably(machine_indices[index], &message, _distributed_message_chat_down, 1,
+					(word)sizeof(message));
+			}
+		}
+		for (local_player_index = local_player_get_next(NONE); local_player_index != NONE;
+			local_player_index = local_player_get_next(local_player_index))
+		{
+			long local_index = local_player_get_player_index(local_player_index);
+
+			if (local_index != NONE &&
+				((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(local_index) == player_index ||
+					chat_hears(channel, has_teams, sender->team_index, player_get(local_index)->team_index,
+						sender_vehicle, chat_player_vehicle(player_get(local_index)))))
+			{
+				chat_add_line(player_index, channel, said, host_name);
+				break;
+			}
 		}
 	}
-	for (local_player_index = local_player_get_next(NONE); local_player_index != NONE;
-		local_player_index = local_player_get_next(local_player_index))
-	{
-		long local_index = local_player_get_player_index(local_player_index);
-
-		if (local_index != NONE &&
-			((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(local_index) == player_index ||
-				chat_hears(channel, has_teams, sender->team_index, player_get(local_index)->team_index,
-					sender_vehicle, chat_player_vehicle(player_get(local_index)))))
-		{
-			chat_add_line(player_index, channel, text, host_name);
-			break;
-		}
-	}
+	while (op && *rest);
 }
 
 /* (the host) a notice to a client machine; or (NONE) to every one, and
@@ -1671,12 +1758,32 @@ void network_chat_handle_up(
 		!distributed_machine_has_player(machine_index, line.player_index) ||
 		!chat_rate_take(&chat_rates[machine_index], now) ||
 		!chat_text_clean(text, line.text, CHAT_TEXT_SIZE) ||
-		(sender = distributed_player(line.player_index)) == NULL)
+		(sender = distributed_player(line.player_index)) == NULL || sender->quit_out_of_game)
 	{
 		return;
 	}
 	/* (a muted player's line goes no further: they are told for how long) */
 	chat_player_name_ascii(sender, name);
+	/* (a dedicated server's "!op <code>": said to no one, the code in it) */
+	if (server_commands_op_login(machine_index, sender->network_player_data.controller_index, name, text))
+		return;
+	/* (an OP's command: not said, muted or not) */
+	if (server_commands_op_chat(machine_index, sender->network_player_data.controller_index, name, text))
+		return;
+	/* (nor a name or a line made up to look like an OP's) */
+	if (halo_server_mode() && !server_commands_player_is_op(machine_index, sender->network_player_data.controller_index))
+	{
+		if (chat_name_claims_op(name))
+		{
+			chat_host_notice(machine_index, "Your line was not sent: \"[OP]\" in a name is for this server's OPs");
+			return;
+		}
+		if (chat_text_claims_op(text))
+		{
+			chat_host_notice(machine_index, "Your line was not sent: \"[OP]\" is for this server's OPs");
+			return;
+		}
+	}
 	/* (a dedicated server's player's "!switch" or "!team", the whole line,
 	muted or not: said to no one, they are moved to the other team and
 	everyone told, or told why not: server_team_switch.c) */
@@ -1890,6 +1997,13 @@ void network_chat_say_unchecked(
 		chat_send(channel, text, FALSE, FALSE);
 }
 
+void network_chat_host_say(
+	char const *text)
+{
+	if (game_connection() == _game_connection_network_server)
+		chat_host_notice(NONE, text);
+}
+
 static void chat_input_begin(
 	short channel, short controller, boolean physical)
 {
@@ -2084,12 +2198,70 @@ unsigned char network_chat_keyboard_open(
 	return chat_input.active && (chat_keyboard.open || chat_input.system_keyboard);
 }
 
-/* whether the chat is out of sight: a menu up (the pause menu, however it
-was opened), a cinematic, or the HUD hidden; no line is typed nor shown */
-static boolean chat_hidden(
+/* whether the game's view is out of sight: a menu up (the pause menu,
+however it was opened), a cinematic, or the HUD hidden; the votes' keys do
+nothing then, as their box is not drawn (network_votekick.c) */
+static boolean chat_view_hidden(
 	void)
 {
 	return ui_widgets_active() || cinematic_in_progress() || (hud_scripted_globals && !hud_scripted_globals->show_hud);
+}
+
+/* whether the chat is out of sight, so that no line is typed nor shown: as
+the view is, but in network co-op only a menu hides it, so that the players
+talk through the cinematics and the HUD their scripts hide */
+static boolean chat_hidden(
+	void)
+{
+	if (network_coop_active())
+		return ui_widgets_active();
+	return chat_view_hidden();
+}
+
+/* the height of the bars a cinematic's letterbox draws across the top and
+bottom of a view this high (an eighth of it each, all the way in:
+cinematic_render), which the lines keep clear of */
+static short chat_letterbox_height(
+	short view_height)
+{
+	real amount;
+
+	if (!cinematic_globals)
+		return 0;
+	amount = cinematic_globals->letterbox_amount;
+	if (amount <= 0.0f)
+		return 0;
+	if (amount > 1.0f)
+		amount = 1.0f;
+	return (short)(amount * 0.125f * view_height + 1.0f);
+}
+
+/* the edge the lines are drawn from moved clear of a cinematic's letterbox,
+which is drawn over the view after the HUD: below its top bar where the
+lines go down from it (the touch controls'), above its bottom one where they
+go up */
+static short chat_edge_clear_of_letterbox(
+	short edge,
+	boolean down,
+	short view_height)
+{
+	short bar = chat_letterbox_height(view_height);
+
+	if (down)
+		return (short)MAX(edge, bar);
+	return (short)MIN(edge, view_height - bar);
+}
+
+/* whether this local player's view shows the line being typed: the typing
+player's own, or, while a cinematic draws the first local player's view
+alone for them all (main_game_render), that one; the line is still the
+typing player's */
+static boolean chat_typing_view(
+	short local_player_index)
+{
+	if (local_player_index == controller_remap_local_player(chat_input.controller))
+		return TRUE;
+	return cinematic_in_progress() && local_player_index == local_player_get_next(NONE);
 }
 
 /* (the host) the machines in the game: one gone has its lines' count let go,
@@ -2187,7 +2359,7 @@ void network_chat_update(
 		unsigned long vote_keys = 0;
 		unsigned long vote_pad = 0;
 
-		if (chat_network_game() && game_in_progress() && !chat_hidden() && !chat_input.active && !console_is_active())
+		if (chat_network_game() && game_in_progress() && !chat_view_hidden() && !chat_input.active && !console_is_active())
 		{
 			vote_keys = halo_keyboard_actions(0) & (FLAG(HALO_KEYBOARD_VOTE_YES) | FLAG(HALO_KEYBOARD_VOTE_NO));
 			if (network_vote_pad_open())
@@ -2775,11 +2947,12 @@ void orig_network_chat_draw(
 {
 	long font_index = hud_get_font_index();
 	unsigned long now = system_milliseconds();
-	boolean speaker = chat_input.active ? local_player_index == controller_remap_local_player(chat_input.controller) :
+	boolean speaker = chat_input.active ? chat_typing_view(local_player_index) :
 		local_player_index == local_player_get_next(NONE);
 	boolean typing = speaker && chat_input.active && !console_is_active();
 	boolean touch = chat_touch_layout();
 	rectangle2d window = render.camera.window_bounds;
+	short view_height = (short)(render.camera.viewport_bounds.y1 - render.camera.viewport_bounds.y0);
 	real_argb_color text_color;
 	struct font_header *font;
 	short line_height;
@@ -2838,6 +3011,7 @@ void orig_network_chat_draw(
 		rows = CHAT_LINES_SHOWN_ANDROID;
 	}
 	right = (short)MIN(right, window.x1);
+	edge = chat_edge_clear_of_letterbox(edge, touch, view_height);
 	/* (laid out at the font's size, the column as much wider; drawn scaled
 	about its corner where the lines start, the bottom left, or the top left
 	with the touch controls) */
@@ -2893,9 +3067,13 @@ void orig_network_chat_draw(
 		rows--;
 		if (chat_keyboard.open)
 		{
-			/* (the on-screen keyboard at its own size) */
+			/* (the on-screen keyboard at its own size, above the letterbox's
+			bottom bar) */
+			rectangle2d keyboard_window = window;
+
+			keyboard_window.y1 = chat_edge_clear_of_letterbox(window.y1, FALSE, view_height);
 			rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
-			chat_keyboard_draw(font_index, &window, line_height);
+			chat_keyboard_draw(font_index, &keyboard_window, line_height);
 			rasterizer_text_set_scale(scale, (real)left, (real)anchor);
 		}
 		/* (scrolled back: a row saying newer lines are below) */

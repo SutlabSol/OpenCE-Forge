@@ -19,7 +19,7 @@ extern "C" {
 
 #include "halo_port_limits.h"
 
-#define FORGE_VERSION_STRING "2.15.2"
+#define FORGE_VERSION_STRING "2.15.3"
 #define FORGE_NETWORK_VERSION 0x4636
 #define FORGE_GAME_KIND 0x46
 #ifndef HALO_PORT_NETWORK_VERSION_STOCK
@@ -178,6 +178,7 @@ struct forge_live_instance
 	int16_t scenario_category; /* enum forge_scenario_block_category, -1 = unspecified */
 	int16_t scenario_block_index; /* -1 = unspecified */
 	long death_tick;           /* Engine game_time_get() tick when item picked up / vehicle destroyed, or -1 */
+	long cached_def_index;     /* Cached engine tag datum index for this live instance, or NONE */
 	float orig_x, orig_y, orig_z; /* Original scenario position if is_default_scenario_object == 1 */
 	float x, y, z;
 	float yaw, pitch, roll;
@@ -338,6 +339,7 @@ int forge_is_multiplayer_session(void);
 int forge_catalog_entry_allowed(struct forge_catalog_entry const *entry);
 uint32_t forge_get_base_map_tag_count(void);
 long forge_resolve_engine_tag(uint32_t group_tag, char const *tag_path, uint32_t *out_actual_group);
+long forge_append_runtime_tag_instance(long group_tag, long parent0, long parent1, char const *tag_path, void *base_address);
 int forge_validate_safe_object_tag(int32_t tag_index);
 int forge_reset_stock_tag_cache(void);
 int forge_ui_installed_tag_count(int category_tab);
@@ -352,12 +354,12 @@ void forge_set_pending_sidecar_leaf(char const *leaf);
 int forge_has_pending_or_active_sidecar(void);
 void forge_load_saved_map_state_if_present(char const *map_name);
 void forge_snap_to_scenario_placement_origin(uint32_t group_tag, char const *tag_path, float *io_x, float *io_y, float *io_z);
-int forge_validate_map_leaf(char const *leaf);
-uint32_t forge_crc32_skip_cr(void const *data, size_t len);
-int forge_sidecar_verify_checksum(char const *text_buf, size_t text_len);
 void forge_prespawn_load_for_map(char const *map_name);
 void forge_prespawn_reset(void);
 int forge_prespawn_should_skip_netgame_equipment(long equipment_block_index, void const *position);
+int forge_runtime_owns_sidecar(void);
+int forge_runtime_uses_team_starts(void);
+int forge_prespawn_should_skip_netgame_equipment_index(long equipment_block_index);
 void forge_clear_all_stock_objects(void);
 void forge_set_status(char const *fmt, ...);
 void forge_draw_screen_rect(short x0, short y0, short x1, short y1, uint32_t argb);
