@@ -2515,6 +2515,7 @@ static int32_t adopt_default_scenario_object(long object_index)
 	inst->active = 1;
 	inst->object_index = object_index;
 	inst->edit_entry_index = -1;
+	inst->cached_def_index = def_idx;
 	inst->group_tag = grp;
 	inst->source_cache_id = 0;
 	inst->is_default_scenario_object = 1;
@@ -3024,6 +3025,7 @@ int32_t forge_3d_spawn_object_at_slot(
 				memset(&g_forge.live_instances[forced_live_idx], 0, sizeof(struct forge_live_instance));
 				g_forge.live_instances[forced_live_idx].object_index = NONE;
 				g_forge.live_instances[forced_live_idx].edit_entry_index = -1;
+				g_forge.live_instances[forced_live_idx].cached_def_index = NONE;
 			}
 		}
 		else if (g_forge.live_instances[forced_live_idx].active &&
@@ -3063,6 +3065,7 @@ int32_t forge_3d_spawn_object_at_slot(
 	inst->active = 1;
 	inst->object_index = NONE;
 	inst->edit_entry_index = -1;
+	inst->cached_def_index = NONE;
 	inst->group_tag = group_tag;
 	inst->source_cache_id = source_cache_id;
 	inst->gametype_flags = 0; /* 0 = All Modes */
@@ -3160,6 +3163,8 @@ int32_t forge_3d_spawn_object_at_slot(
 							   actual_grp == 'vehi' || actual_grp == 'weap' ||
 							   actual_grp == 'eqip' || actual_grp == 'bipd');
 		int skip_local_obj_new_on_client = (game_connection() == _game_connection_network_client && is_net_obj_type);
+
+		inst->cached_def_index = def_idx;
 
 		if (def_idx != NONE && !skip_local_obj_new_on_client)
 		{
@@ -3944,6 +3949,7 @@ void forge_init_map_scenario_entities(void)
 		inst->z = loc->position.z;
 		inst->yaw = loc->facing;
 		inst->object_index = NONE;
+		inst->cached_def_index = NONE;
 	}
 
 	/* 2. Load existing scenario netgame_flags (Teleporters In/Out, KOTH Hills, Oddballs, CTF Flags, Race Nodes)
@@ -4021,6 +4027,7 @@ void forge_init_map_scenario_entities(void)
 		inst->z = flg->position.z;
 		inst->yaw = flg->facing;
 		inst->object_index = NONE;
+		inst->cached_def_index = NONE;
 	}
 
 	/* 3. Deterministically register all default non-networked scenario objects (scenery, machines,
@@ -4070,6 +4077,7 @@ void forge_init_map_scenario_entities(void)
 			inst->active = 1;
 			inst->object_index = o_idx;
 			inst->edit_entry_index = -1;
+			inst->cached_def_index = def_idx;
 			inst->group_tag = grp;
 			inst->source_cache_id = 0;
 			inst->is_default_scenario_object = 1;
@@ -5852,9 +5860,12 @@ static void forge_enforce_runtime_object_properties(void)
 		obj = forge_valid_object_get(inst->object_index);
 		if (obj && !inst->is_default_scenario_object)
 		{
-			uint32_t actual_grp = inst->group_tag;
-			long def_idx = forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
-			if (def_idx != NONE && obj->definition_index != def_idx)
+			if (inst->cached_def_index == NONE)
+			{
+				uint32_t actual_grp = inst->group_tag;
+				inst->cached_def_index = forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
+			}
+			if (inst->cached_def_index != NONE && obj->definition_index != inst->cached_def_index)
 			{
 				char const *oname = (obj->definition_index != NONE) ? tag_get_name(obj->definition_index) : NULL;
 				int type_matches =
@@ -5929,7 +5940,7 @@ int forge_should_skip_netgame_equipment_spawn(
 	long cur_tick;
 	int i;
 
-	if (!position)
+	if (!position || !forge_runtime_owns_sidecar())
 		return 0;
 
 	if (g_forge.edit_state.clear_stock_objects ||
@@ -6164,6 +6175,7 @@ static void forge_reconcile_live_instances(void)
 						dinst->active = 0;
 						dinst->object_index = NONE;
 						dinst->edit_entry_index = i;
+						dinst->cached_def_index = NONE;
 						dinst->group_tag = de->group_tag;
 						dinst->is_default_scenario_object = 1;
 						dinst->orig_x = de->orig_x;
@@ -6371,8 +6383,12 @@ static void forge_reconcile_live_instances(void)
 		obj = forge_valid_object_get(inst->object_index);
 		if (obj)
 		{
-			actual_grp = inst->group_tag;
-			def_idx = forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
+			if (inst->cached_def_index == NONE)
+			{
+				actual_grp = inst->group_tag;
+				inst->cached_def_index = forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
+			}
+			def_idx = inst->cached_def_index;
 			if (def_idx != NONE && obj->definition_index != def_idx)
 			{
 				char const *oname = (obj->definition_index != NONE) ? tag_get_name(obj->definition_index) : NULL;
@@ -6479,7 +6495,10 @@ static void forge_reconcile_live_instances(void)
 		if (reverted || !obj)
 		{
 			actual_grp = inst->group_tag;
-			def_idx = forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
+			def_idx = (inst->cached_def_index != NONE)
+				? inst->cached_def_index
+				: forge_resolve_engine_tag(inst->group_tag, inst->tag_path, &actual_grp);
+			inst->cached_def_index = def_idx;
 			if (obj && def_idx != NONE && obj->definition_index != def_idx)
 			{
 				char const *oname = (obj->definition_index != NONE) ? tag_get_name(obj->definition_index) : NULL;
@@ -6818,7 +6837,10 @@ void forge_3d_update(float dt)
 		return;
 	}
 
-	/* Ensure Forge runtime & stock Xbox / [MAP] tag catalogs are initialized in BOTH Forge and Standard Gamemodes */
+	/* Ensure Forge runtime & [MAP] tag catalog are initialized when Forge runtime owns the session */
+	if (!forge_runtime_owns_sidecar())
+		return;
+
 	forge_runtime_init();
 	if (g_forge.active_weld_group < 1 || g_forge.active_weld_group > FORGE_MAX_WELD_GROUPS)
 		g_forge.active_weld_group = 1;
