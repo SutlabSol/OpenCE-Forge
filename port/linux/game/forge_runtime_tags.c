@@ -53,6 +53,7 @@ and sidecar map state persistence.
 #include <stdarg.h>
 
 #include "forge_engine.h"
+#include "forge_sidecar.h"
 
 boolean tag_index_is_group(long tag_index, tag group_tag);
 
@@ -1109,6 +1110,10 @@ static struct
 	void *saved_base_instances;
 	long saved_base_count;
 	void *allocated_instances;
+	long allocated_capacity;
+	char **name_ptrs;
+	int name_count;
+	int name_cap;
 	int count;
 	struct forge_dynamic_tag_entry entries[FORGE_MAX_DYNAMIC_TAGS];
 } s_dyn_tags;
@@ -1140,6 +1145,13 @@ void forge_runtime_on_map_unload(void)
 		free(s_dyn_tags.allocated_instances);
 		s_dyn_tags.allocated_instances = NULL;
 	}
+	s_dyn_tags.allocated_capacity = 0;
+	for (i = 0; i < s_dyn_tags.name_count; i++)
+		free(s_dyn_tags.name_ptrs[i]);
+	free(s_dyn_tags.name_ptrs);
+	s_dyn_tags.name_ptrs = NULL;
+	s_dyn_tags.name_count = 0;
+	s_dyn_tags.name_cap = 0;
 	s_dyn_tags.count = 0;
 	if (g_forge.initialized && g_forge.catalog_count > 0)
 	{
@@ -1278,7 +1290,23 @@ static void build_hw_part_from_arrays(
 		hw_tris);
 }
 
-static long append_runtime_tag_instance(
+static void track_dyn_tag_name(char *name_copy)
+{
+	if (!name_copy)
+		return;
+	if (s_dyn_tags.name_count >= s_dyn_tags.name_cap)
+	{
+		int new_cap = (s_dyn_tags.name_cap > 0) ? (s_dyn_tags.name_cap * 2) : 64;
+		char **grown = (char **)realloc(s_dyn_tags.name_ptrs, (size_t)new_cap * sizeof(char *));
+		if (!grown)
+			return;
+		s_dyn_tags.name_ptrs = grown;
+		s_dyn_tags.name_cap = new_cap;
+	}
+	s_dyn_tags.name_ptrs[s_dyn_tags.name_count++] = name_copy;
+}
+
+long forge_append_runtime_tag_instance(
 	long group_tag,
 	long parent0,
 	long parent1,
@@ -1287,11 +1315,13 @@ static long append_runtime_tag_instance(
 {
 	long existing_count = 0;
 	struct forge_cache_file_tag_instance *instances;
-	struct forge_cache_file_tag_instance *grown;
+	struct forge_cache_file_tag_instance *buf;
 	long max_salt = 0xE174;
 	long i, new_abs_idx, new_tag_index;
 	char *name_copy;
 
+	if (!tag_path || !tag_path[0])
+		return NONE;
 	instances = (struct forge_cache_file_tag_instance *)cache_files_tag_instances(&existing_count);
 	if (!instances || existing_count <= 0 || existing_count >= 65000)
 		return NONE;
@@ -1302,22 +1332,39 @@ static long append_runtime_tag_instance(
 		s_dyn_tags.saved_base_count = existing_count;
 	}
 
-	grown = (struct forge_cache_file_tag_instance *)malloc((size_t)(existing_count + 1) * sizeof(*grown));
-	name_copy = (char *)malloc(strlen(tag_path) + 1);
-	if (!grown || !name_copy)
+	buf = (struct forge_cache_file_tag_instance *)s_dyn_tags.allocated_instances;
+	if (!buf || existing_count >= s_dyn_tags.allocated_capacity)
 	{
-		free(grown);
-		free(name_copy);
+		long new_cap = (s_dyn_tags.allocated_capacity > 0) ? (s_dyn_tags.allocated_capacity * 2) : (existing_count + 64);
+		struct forge_cache_file_tag_instance *grown;
+		if (new_cap <= existing_count)
+			new_cap = existing_count + 64;
+		if (new_cap > 65000)
+			new_cap = 65000;
+		grown = (struct forge_cache_file_tag_instance *)realloc(buf, (size_t)new_cap * sizeof(*grown));
+		if (!grown)
+			return NONE;
+		if (!buf)
+			memcpy(grown, instances, (size_t)existing_count * sizeof(*grown));
+		buf = grown;
+		s_dyn_tags.allocated_instances = buf;
+		s_dyn_tags.allocated_capacity = new_cap;
+	}
+
+	name_copy = (char *)malloc(strlen(tag_path) + 1u);
+	if (!name_copy)
+	{
+		cache_files_set_tag_instances(buf, existing_count);
 		return NONE;
 	}
-	memcpy(grown, instances, (size_t)existing_count * sizeof(*grown));
 	strcpy(name_copy, tag_path);
+	track_dyn_tag_name(name_copy);
 
 	for (i = 0; i < existing_count; i++)
 	{
-		if (instances[i].tag_index != NONE)
+		if (buf[i].tag_index != NONE)
 		{
-			long s = (long)(((unsigned long)instances[i].tag_index >> 16) & 0x7FFFu);
+			long s = (long)(((unsigned long)buf[i].tag_index >> 16) & 0x7FFFu);
 			if (s > max_salt)
 				max_salt = s;
 		}
@@ -1370,18 +1417,15 @@ static long append_runtime_tag_instance(
 				break;
 		}
 	}
-	memset(&grown[new_abs_idx], 0, sizeof(grown[new_abs_idx]));
-	grown[new_abs_idx].group_tag = group_tag;
-	grown[new_abs_idx].parent_group_tags[0] = parent0;
-	grown[new_abs_idx].parent_group_tags[1] = parent1;
-	grown[new_abs_idx].tag_index = new_tag_index;
-	grown[new_abs_idx].name = name_copy;
-	grown[new_abs_idx].base_address = base_address;
+	memset(&buf[new_abs_idx], 0, sizeof(buf[new_abs_idx]));
+	buf[new_abs_idx].group_tag = group_tag;
+	buf[new_abs_idx].parent_group_tags[0] = parent0;
+	buf[new_abs_idx].parent_group_tags[1] = parent1;
+	buf[new_abs_idx].tag_index = new_tag_index;
+	buf[new_abs_idx].name = name_copy;
+	buf[new_abs_idx].base_address = base_address;
 
-	cache_files_set_tag_instances(grown, existing_count + 1);
-	if (s_dyn_tags.allocated_instances)
-		free(s_dyn_tags.allocated_instances);
-	s_dyn_tags.allocated_instances = grown;
+	cache_files_set_tag_instances(buf, existing_count + 1);
 
 	return new_tag_index;
 }
@@ -1704,55 +1748,6 @@ int forge_has_pending_or_active_sidecar(void)
 
 static int forge_write_sidecar_state_file(char const *leaf);
 
-int forge_validate_map_leaf(char const *leaf)
-{
-	static char const *const reserved_names[22] = {
-		"CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-	};
-	char stem[64];
-	size_t len;
-	size_t stem_len;
-	size_t i;
-
-	if (!leaf || !leaf[0])
-		return 0;
-	len = strlen(leaf);
-	if (len >= 64u)
-		return 0;
-	if (leaf[0] == ' ' || leaf[0] == '.' || leaf[len - 1u] == ' ' || leaf[len - 1u] == '.')
-		return 0;
-
-	for (i = 0; i < len; i++)
-	{
-		unsigned char c = (unsigned char)leaf[i];
-		if (c < 0x20u || c == 0x7Fu)
-			return 0;
-		if (c == '/' || c == '\\' || c == ':' || c == '*' ||
-			c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-		{
-			return 0;
-		}
-		if (c == '.' && i + 1u < len && leaf[i + 1u] == '.')
-			return 0;
-	}
-
-	stem_len = 0;
-	while (stem_len < len && leaf[stem_len] != '.' && stem_len < sizeof(stem) - 1u)
-	{
-		stem[stem_len] = leaf[stem_len];
-		stem_len++;
-	}
-	stem[stem_len] = '\0';
-	for (i = 0; i < sizeof(reserved_names) / sizeof(reserved_names[0]); i++)
-	{
-		if (_stricmp(stem, reserved_names[i]) == 0)
-			return 0;
-	}
-	return 1;
-}
-
 uint32_t forge_crc32_skip_cr(void const *data, size_t len)
 {
 	unsigned char const *bytes = (unsigned char const *)data;
@@ -1777,85 +1772,6 @@ uint32_t forge_crc32_skip_cr(void const *data, size_t len)
 		}
 	}
 	return crc ^ 0xFFFFFFFFu;
-}
-
-static int parse_hex_u32_exact8(char const *str, uint32_t *out_val)
-{
-	uint32_t v = 0;
-	int i;
-
-	if (!str || !out_val)
-		return 0;
-	while (*str == ' ' || *str == '\t')
-		str++;
-	for (i = 0; i < 8; i++)
-	{
-		unsigned char c = (unsigned char)str[i];
-		uint32_t nib;
-		if (c >= '0' && c <= '9')
-			nib = (uint32_t)(c - '0');
-		else if (c >= 'a' && c <= 'f')
-			nib = (uint32_t)(10 + (c - 'a'));
-		else if (c >= 'A' && c <= 'F')
-			nib = (uint32_t)(10 + (c - 'A'));
-		else
-			return 0;
-		v = (v << 4) | nib;
-	}
-	if (str[8] != '\0' && str[8] != ' ' && str[8] != '\t')
-		return 0;
-	*out_val = v;
-	return 1;
-}
-
-int forge_sidecar_verify_checksum(char const *text_buf, size_t text_len)
-{
-	char const *cur;
-	char const *end;
-	char const *state_start = NULL;
-	int has_checksum = 0;
-	uint32_t expected_crc = 0;
-
-	if (!text_buf || text_len == 0)
-		return 0;
-	cur = text_buf;
-	end = text_buf + text_len;
-
-	while (cur < end)
-	{
-		char const *line_start = cur;
-		size_t len = 0;
-		char line[256];
-
-		while (cur + len < end && cur[len] != '\r' && cur[len] != '\n')
-			len++;
-		cur += len;
-		while (cur < end && (*cur == '\r' || *cur == '\n'))
-			cur++;
-
-		if (len >= sizeof(line))
-			len = sizeof(line) - 1u;
-		memcpy(line, line_start, len);
-		line[len] = '\0';
-
-		if (strcmp(line, "[ForgeState]") == 0)
-		{
-			state_start = line_start;
-			break;
-		}
-		if (strncmp(line, "Checksum=", 9) == 0)
-		{
-			if (!parse_hex_u32_exact8(line + 9, &expected_crc))
-				return 0;
-			has_checksum = 1;
-		}
-	}
-
-	if (!has_checksum)
-		return 1;
-	if (!state_start)
-		return 0;
-	return forge_crc32_skip_cr(state_start, (size_t)(end - state_start)) == expected_crc;
 }
 
 static int forge_is_finite_float(float v)
@@ -2256,6 +2172,34 @@ int forge_prespawn_should_skip_netgame_equipment(
 		}
 	}
 	return 0;
+}
+
+int forge_runtime_owns_sidecar(void)
+{
+	return (g_forge_session_enabled || forge_is_multiplayer_session() || halo_server_mode()) ? 1 : 0;
+}
+
+int forge_runtime_uses_team_starts(void)
+{
+	return g_forge.edit_state.replace_player_spawns ? 1 : 0;
+}
+
+int forge_prespawn_should_skip_netgame_equipment_index(long equipment_block_index)
+{
+	struct scenario *scen;
+	void const *pos = NULL;
+
+	if (!forge_runtime_owns_sidecar())
+		return 0;
+	scen = global_scenario_try_and_get();
+	if (scen && equipment_block_index >= 0 && equipment_block_index < scen->netgame_equipment.count)
+	{
+		struct scenario_netgame_equipment const *eq = TAG_BLOCK_GET_ELEMENT(
+			&scen->netgame_equipment, equipment_block_index, struct scenario_netgame_equipment);
+		if (eq)
+			pos = &eq->position;
+	}
+	return forge_prespawn_should_skip_netgame_equipment(equipment_block_index, pos);
 }
 
 static int does_custom_map_file_exist(char const *leaf)
@@ -2783,6 +2727,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 							dinst->active = 0;
 							dinst->object_index = NONE;
 							dinst->edit_entry_index = de_idx;
+							dinst->cached_def_index = NONE;
 							dinst->group_tag = (uint32_t)grp;
 							dinst->is_default_scenario_object = 1;
 							dinst->scenario_category = de->scenario_category;
@@ -2953,6 +2898,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 					inst->active = 1;
 					inst->object_index = NONE;
 					inst->edit_entry_index = -1;
+					inst->cached_def_index = NONE;
 					inst->group_tag = 'spwn';
 					inst->team_designator = (int16_t)steam;
 					inst->gametype_flags = (uint16_t)sgflags;
@@ -2997,6 +2943,7 @@ static void parse_forge_state_text_buffer(char const *text_buf, char const *leaf
 					inst->active = 1;
 					inst->object_index = NONE;
 					inst->edit_entry_index = -1;
+					inst->cached_def_index = NONE;
 					inst->group_tag = (ftype == 6 || ftype == 7) ? 'tele' : 'flag';
 					inst->netgame_flag_type = (int16_t)ftype;
 					inst->team_designator = (int16_t)fusage;
@@ -3907,7 +3854,7 @@ static long get_or_create_translucent_marker_shader(int color_preset, int is_hig
 			return NONE;
 		bgrp->bitmaps.count = 1;
 		bgrp->bitmaps.address = bmp;
-		bitm_idx = append_runtime_tag_instance('bitm', NONE, NONE, bitm_name, bgrp);
+		bitm_idx = forge_append_runtime_tag_instance('bitm', NONE, NONE, bitm_name, bgrp);
 		if (bitm_idx == NONE)
 			return NONE;
 	}
@@ -3956,7 +3903,7 @@ static long get_or_create_translucent_marker_shader(int color_preset, int is_hig
 	*(float *)(soso_def + 0x154) = 0.0f;
 	*(int32_t *)(soso_def + 0x170) = NONE;
 
-	return append_runtime_tag_instance('soso', 'shdr', NONE, shdr_name, soso_def);
+	return forge_append_runtime_tag_instance('soso', 'shdr', NONE, shdr_name, soso_def);
 }
 
 struct forge_proc_mesh_builder

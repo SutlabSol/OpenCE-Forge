@@ -5,7 +5,7 @@ struct environment_receiver_uniforms
 {
     GLint frame, camera, projection, radius, reversed_depth, viewport, soft, color;
     GLint reach_min, reach_max;
-    GLint sun_multisampled;
+    GLint sun_multisampled, sun_untinted_strength;
     GLint clip_offset, sun_frame, sun_color_radius, sun_soft, sun_detail, sun_region, sun_eye, sun_close, sun_contact;
 };
 
@@ -41,10 +41,10 @@ static struct
     GLuint far_bsp, far_objects, far_fbo;
     int far_available, drawing_far;
     float far_frame[16];
-    float tint[3];
+    float tint[3], untinted_strength;
     int ready, model, soft, partial;
     int writing, sky;
-    int size, valid, projecting, object_checked;
+    int size, valid, projecting, object_checked, object_maps_clear;
     float frame[16], radius;
     float detail_frame[16], detail_radius, detail[4], region[16], eye[4];
     float close_frame[16], close_radius, close[4];
@@ -59,7 +59,7 @@ static struct
 {
     GLuint depth, fbo, receiver;
     int size, layers, layer, rendering, spot_partial, valid_static, checked_layers, mask, soft;
-    float origins[SPOT_SOURCES][4], frames[SPOT_SOURCES][16], colors[SPOT_SOURCES][4], static_frames[FIXTURE_LIMIT][16];
+    float crops[FIXTURE_LIMIT][4], origins[SPOT_SOURCES][4], frames[SPOT_SOURCES][16], colors[SPOT_SOURCES][4], static_frames[FIXTURE_LIMIT][16];
     float camera[16], projection[16];
 } spots;
 static unsigned long long spot_window;
@@ -169,6 +169,8 @@ static int environment_resize_texture(GLuint *current, GLuint *target, int width
     }
     if (*current) glDeleteTextures(1, current);
     *current = next;
+    if (current == &sun.object_depth || current == &sun.far_objects)
+        sun.object_maps_clear = 0;
     return 1;
 }
 
@@ -199,6 +201,7 @@ static void environment_receiver_locations(GLuint program, struct environment_re
         u->clip_offset = glGetUniformLocation(program, "clip_offset");
         u->sun_frame = glGetUniformLocation(program, "sun_frame");
         u->sun_color_radius = glGetUniformLocation(program, "sun_color_radius");
+        u->sun_untinted_strength = glGetUniformLocation(program, "sun_untinted_strength");
         u->sun_soft = glGetUniformLocation(program, "sun_soft");
         u->sun_multisampled = glGetUniformLocation(program, "sun_multisampled");
         u->sun_contact = glGetUniformLocation(program,"sun_contact");
@@ -814,6 +817,7 @@ int modern_environment_end(int complete, const float camera[16], const float pro
             glBindTextures(9,1,&sun.static_depth); glBindSampler(9,0);
             glUniformMatrix4fv(u->sun_frame,1,GL_FALSE,sun.frame);
             glUniform4fv(u->sun_color_radius,1,(const float[4]){color[0],color[1],color[2],sun.radius});
+            glUniform1f(u->sun_untinted_strength,sun.untinted_strength);
             glUniform1i(u->sun_soft,sun.soft);
             glUniform1i(u->sun_multisampled,environment.multisampled_depth);
             glUniform4fv(u->sun_close,1,sun.close);
@@ -1071,7 +1075,11 @@ void modern_environment_sun_surfaces(const unsigned char *owners, int tiles)
    the same map without dropping later casters. Clear each attachment once. */
 static int sun_draw_batch(void)
 {
+    /* An empty tail after a flush still has casters. Static BSP passes
+       can also write depth into the posed maps' attachments. */
+    int empty = !sun.writing && !sun.partial && !draw_count && !failed;
     if (!sun.projecting || !environment_drawing) return 0;
+    if (empty && sun.object_maps_clear) return 1;
     if (sun.writing & SUN_TILE_NEAR)
     {
         glBindFramebuffer(GL_FRAMEBUFFER,environment.depth_fbo);
@@ -1132,6 +1140,7 @@ static int sun_draw_batch(void)
         sun.drawing_detail = 0;
         sun.detail_drawn |= 8;
     }
+    sun.object_maps_clear = ok && empty;
     sun_detail_in_batch = 0;
     sun.partial = 1;
     draw_count = 0;
@@ -1150,7 +1159,7 @@ int modern_environment_sun_static(int complete)
     return ok;
 }
 
-int modern_environment_sun_finish(int complete, const float color[3])
+int modern_environment_sun_finish(int complete, const float color[3], float untinted_strength)
 {
     int required = SUN_TILE_NEAR | (sun.far_available ? SUN_TILE_FAR : 0) | (sun.static_detail ? SUN_TILE_DETAIL : 0);
     sun.ready = complete && sun.valid == required && sun_draw_batch();
@@ -1159,11 +1168,13 @@ int modern_environment_sun_finish(int complete, const float color[3])
        error every frame serializes unrelated lighting work ahead of this pass. */
     if (sun.ready && !sun.object_checked)
         sun.object_checked = sun.ready = glGetError() == GL_NO_ERROR;
+    if (!sun.ready) sun.object_maps_clear = 0;
     if (!(sun.detail_drawn & 1) && !sun.static_detail) sun.detail[2] = 0.f;
     if (!(sun.detail_drawn & 8)) sun.contact[2] = 0.f;
     if (!(sun.detail_drawn & 2)) sun.close[2] = 0.f;
     sun_detail_caster = 0;
     memcpy(sun.tint,color,sizeof(sun.tint));
+    sun.untinted_strength = untinted_strength;
     sun.partial = sun.projecting = drawing = environment_drawing = draw_count = 0;
     glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
     xgpu_gl_end_external_pass();

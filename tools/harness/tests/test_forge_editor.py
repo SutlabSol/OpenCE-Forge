@@ -12,11 +12,17 @@ def generated(fault=None):
     m3d = read("port/linux/game/forge_3d_mode.c")
     rt = read("port/linux/game/forge_runtime_tags.c")
     fe = read("port/linux/game/forge_engine.h")
+    fcb = read("port/linux/game/forge_cache_builder.h")
     oh = read("source/objects/objects.h")
 
     types = "\n".join([
         enum_with(fe, "_forge_physics_phased"),
         enum_with(oh, "_object_forge_phased_bit"),
+        "#ifndef NONE",
+        "#define NONE (-1)",
+        "#endif",
+        "#define FORGE_MAX_PLACED_OBJECTS 1024" if "#define FORGE_MAX_PLACED_OBJECTS 1024" in fcb else "#define FORGE_MAX_PLACED_OBJECTS 512",
+        "#define FORGE_MAX_LIVE_INSTANCES 1024",
         "#ifndef SET_FLAG",
         "#define SET_FLAG(flags, bit, val) ((val) ? ((flags) |= (1UL << (bit))) : ((flags) &= ~(1UL << (bit))))",
         "#endif",
@@ -24,6 +30,21 @@ def generated(fault=None):
         "#define TRUE 1",
         "#define FALSE 0",
         "#endif",
+        "struct forge_tag_inst { long group_tag; long parent_group_tags[2]; long tag_index; char *name; void *base_address; unsigned long unused[2]; };",
+        "#define forge_cache_file_tag_instance forge_tag_inst",
+        "static void *s_test_tag_instances = NULL;",
+        "static long s_test_tag_count = 0;",
+        "static void *cache_files_tag_instances(long *c) { if (c) *c = s_test_tag_count; return s_test_tag_instances; }",
+        "static void cache_files_set_tag_instances(void *p, long c) { s_test_tag_instances = p; s_test_tag_count = c; }",
+        "static struct { void *saved_base_instances; long saved_base_count; void *allocated_instances; long allocated_capacity; char **name_ptrs; int name_count; int name_cap; } s_dyn_tags;",
+        "static void forge_runtime_on_map_unload_test_table(void) {",
+        "    int i;",
+        "    if (s_dyn_tags.saved_base_instances) { cache_files_set_tag_instances(s_dyn_tags.saved_base_instances, s_dyn_tags.saved_base_count); s_dyn_tags.saved_base_instances = NULL; s_dyn_tags.saved_base_count = 0; }",
+        "    if (s_dyn_tags.allocated_instances) { free(s_dyn_tags.allocated_instances); s_dyn_tags.allocated_instances = NULL; }",
+        "    s_dyn_tags.allocated_capacity = 0;",
+        "    for (i = 0; i < s_dyn_tags.name_count; i++) free(s_dyn_tags.name_ptrs[i]);",
+        "    free(s_dyn_tags.name_ptrs); s_dyn_tags.name_ptrs = NULL; s_dyn_tags.name_count = 0; s_dyn_tags.name_cap = 0;",
+        "}",
     ])
 
     code = "\n".join([
@@ -39,6 +60,8 @@ def generated(fault=None):
         function(m3d, "forge_compute_nudge_angle_step"),
         function(m3d, "forge_hold_to_delete_tick"),
         function(rt, "forge_compute_catalog_hash"),
+        function(rt, "track_dyn_tag_name"),
+        function(rt, "forge_append_runtime_tag_instance"),
     ])
     if fault:
         code = mutated(code, *fault)
@@ -48,6 +71,7 @@ def generated(fault=None):
 @pytest.mark.parametrize("case", [
     "euler", "gametype", "hash", "input_suppress",
     "phased_flags", "grab_clamp", "item_unbury", "nudge_math", "hold_delete",
+    "tag_table_and_limits",
 ])
 def test_case(case):
     status, output = run(build("forge_editor", generated()), case)
