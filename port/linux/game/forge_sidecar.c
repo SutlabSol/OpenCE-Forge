@@ -12,6 +12,7 @@ Read-only runtime playback of OpenCE Forge .txt sidecar maps using active-map
 #endif
 
 #include "cseries.h"
+#include "cache/cache_files.h"
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/players.h"
@@ -24,14 +25,15 @@ Read-only runtime playback of OpenCE Forge .txt sidecar maps using active-map
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 
+#include "interface/ui_widget.h"
+#include "networking/network_game_globals.h"
+#include "mcc_cache.h"
+#include "mcc_maps.h"
+#include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
 #include "forge_cache_builder.h"
 #include "forge_sidecar.h"
 
-#undef fopen
-#undef fclose
-#undef fread
-#undef fseek
 #undef malloc
 #undef free
 
@@ -83,26 +85,6 @@ struct forge_sidecar_tag_instance
 typedef char forge_sidecar_tag_instance_size_assert[
 	sizeof(struct forge_sidecar_tag_instance) == 32 ? 1 : -1];
 
-struct forge_sidecar_deleted_eq
-{
-	int16_t scenario_category;
-	int16_t scenario_block_index;
-	float orig_x;
-	float orig_y;
-	float orig_z;
-};
-
-struct forge_prespawn_default_delete
-{
-	uint32_t group_tag;
-	int16_t scenario_category;
-	int16_t scenario_block_index;
-	float orig_x;
-	float orig_y;
-	float orig_z;
-	char tag_path[FORGE_TAG_PATH_MAX];
-};
-
 struct forge_sidecar_instance
 {
 	uint8_t active;
@@ -148,29 +130,26 @@ struct forge_sidecar_netgame_flag
 
 /* ---------- globals */
 
-static char s_active_map_name[256];
-static char s_pending_sidecar_leaf[128];
-static int s_sidecar_applied = 0;
+/* The menu selects a variant by its base. Keep it across a local round restart. */
+static char s_selected_base[256];
+static char *s_round_text;
+static struct tag_block s_original_spawns, s_original_flags, s_original_equipment;
+static struct scenario_netgame_equipment *s_round_equipment;
+static char s_selected_sidecar_leaf[128];
 
 static struct forge_sidecar_instance s_instances[FORGE_SIDECAR_MAX_INSTANCES];
 static int s_instance_count = 0;
 
-static struct forge_sidecar_deleted_eq s_deleted_eq[FORGE_MAX_DEFAULT_OBJECT_EDITS];
-static int s_deleted_eq_count = 0;
-
 static struct forge_sidecar_spawn s_spawns[FORGE_SIDECAR_MAX_SPAWNS];
 static int s_spawn_count = 0;
-static int s_replace_spawns = 0;
 
 static struct forge_sidecar_netgame_flag s_flags[FORGE_SIDECAR_MAX_FLAGS];
 static int s_flag_count = 0;
-static int s_replace_flags = 0;
 
+static struct forge_default_object_edit s_parsed_defs[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+static int s_parsed_def_count;
 static int s_prespawn_active = 0;
 static int s_prespawn_clear_stock = 0;
-static struct forge_prespawn_default_delete s_prespawn_deletes[FORGE_MAX_DEFAULT_OBJECT_EDITS];
-static int s_prespawn_delete_count = 0;
-static int s_runtime_clear_stock = 0;
 
 /* ---------- helpers */
 
@@ -190,17 +169,12 @@ static char const *leaf_from_path(char const *path)
 
 static void reset_sidecar_runtime(void)
 {
-	s_sidecar_applied = 0;
 	s_instance_count = 0;
-	s_deleted_eq_count = 0;
+	s_parsed_def_count = 0;
 	s_spawn_count = 0;
-	s_replace_spawns = 0;
 	s_flag_count = 0;
-	s_replace_flags = 0;
 	s_prespawn_active = 0;
 	s_prespawn_clear_stock = 0;
-	s_prespawn_delete_count = 0;
-	s_runtime_clear_stock = 0;
 }
 
 int forge_validate_map_leaf(char const *leaf)
@@ -412,14 +386,14 @@ static void euler_to_forward_up(
 	vectors3d_from_euler_angles3d(forward, up, &angles);
 }
 
-static char *read_entire_text_file(char const *host_path, size_t *out_size)
+static char *read_entire_text_file(char const *path, size_t *out_size)
 {
 	FILE *f;
 	long fsz;
 	char *buf;
 	size_t nread;
 
-	f = fopen(host_path, "rb");
+	f = fopen(path, "rb");
 	if (!f)
 		return NULL;
 	if (fseek(f, 0, SEEK_END) != 0)
@@ -478,50 +452,29 @@ static int sidecar_read_base_map(char const *text_buf, char *out_base, size_t ou
 		else if (_strnicmp(line, "Base Map:", 9) == 0)
 		{
 			char const *p = line + 9;
+			char *separator;
 			while (*p == ' ' || *p == '\t')
 				p++;
 			snprintf(out_base, out_sz, "%s", p);
+			for (separator = out_base; *separator; separator++)
+				if (*separator == '/')
+					*separator = '\\';
 		}
 	}
 	return is_forge && out_base[0] != '\0';
 }
 
-static short find_mp_level_index(
-	char const *const *names,
-	short total,
-	short xbox_cnt,
-	short skip_index,
-	char const *base_map)
+/* The list contains Xbox maps first, followed by CE maps and standalone
+variants. Only an unqualified base may match the leaf of a level name. */
+static short find_mp_level_index(char const *const *names, short total, char const *base_map)
 {
-	char const *bm_leaf;
-	int prefer_ce = 0;
 	short k;
-
-	if (!names || total <= 0 || !base_map || !base_map[0])
-		return NONE;
-	if (_strnicmp(base_map, "custom_maps\\", 12) == 0 ||
-		_strnicmp(base_map, "custom_maps/", 12) == 0)
-	{
-		prefer_ce = 1;
-	}
-	bm_leaf = leaf_from_path(base_map);
+	boolean qualified = leaf_from_path(base_map) != base_map;
 
 	for (k = 0; k < total; k++)
 	{
-		if (k != skip_index && names[k] && _stricmp(names[k], base_map) == 0)
-			return k;
-	}
-	if (!prefer_ce)
-	{
-		for (k = 0; k < xbox_cnt && k < total; k++)
-		{
-			if (k != skip_index && names[k] && _stricmp(leaf_from_path(names[k]), bm_leaf) == 0)
-				return k;
-		}
-	}
-	for (k = 0; k < total; k++)
-	{
-		if (k != skip_index && names[k] && _stricmp(leaf_from_path(names[k]), bm_leaf) == 0)
+		if (names[k] && !_stricmp(qualified ? names[k] : leaf_from_path(names[k]), base_map) &&
+			!custom_edition_maps_sidecar_only(custom_edition_maps_level_display_index(k)))
 			return k;
 	}
 	return NONE;
@@ -536,17 +489,12 @@ static int is_object_group_tag(uint32_t group_tag)
 
 static long resolve_active_map_object_tag(uint32_t group_tag, char const *tag_path)
 {
-	long def_idx;
 	long count = 0;
 	long i;
 	struct forge_sidecar_tag_instance *instances;
 
 	if (!tag_path || !tag_path[0] || !is_object_group_tag(group_tag))
 		return NONE;
-
-	def_idx = tag_loaded((tag)group_tag, tag_path);
-	if (def_idx != NONE)
-		return def_idx;
 
 	instances = (struct forge_sidecar_tag_instance *)cache_files_tag_instances(&count);
 	if (!instances || count <= 0)
@@ -561,15 +509,6 @@ static long resolve_active_map_object_tag(uint32_t group_tag, char const *tag_pa
 		{
 			return instances[i].tag_index;
 		}
-	}
-	for (i = 0; i < count; i++)
-	{
-		uint32_t g;
-		if (instances[i].tag_index == NONE || !instances[i].base_address || !instances[i].name)
-			continue;
-		g = (uint32_t)instances[i].group_tag;
-		if (is_object_group_tag(g) && _stricmp(instances[i].name, tag_path) == 0)
-			return instances[i].tag_index;
 	}
 	return NONE;
 }
@@ -661,10 +600,21 @@ static void move_existing_object(
 	}
 }
 
+static boolean forge_edit_matches_tag(long definition, uint32_t group, char const *path)
+{
+	char const *name;
+
+	if (definition == NONE || tag_get_group_tag(definition) != group)
+		return FALSE;
+	name = tag_get_name(definition);
+	return name && *name && !_stricmp(name, path);
+}
+
 static long find_default_object_near(
 	float ox,
 	float oy,
 	float oz,
+	uint32_t group_tag,
 	char const *tag_path)
 {
 	struct object_iterator iter;
@@ -689,12 +639,8 @@ static long find_default_object_near(
 		{
 			continue;
 		}
-		if (obj->definition_index != NONE && tag_path && tag_path[0])
-		{
-			char const *oname = tag_get_name(obj->definition_index);
-			if (oname && oname[0] && _stricmp(oname, tag_path) != 0)
-				continue;
-		}
+		if (!forge_edit_matches_tag(obj->definition_index, group_tag, tag_path))
+			continue;
 		for (i = 0; i < s_instance_count; i++)
 		{
 			if (s_instances[i].active && s_instances[i].object_index == iter.index)
@@ -744,6 +690,7 @@ static long find_default_object_by_index_or_near(
 	float ox,
 	float oy,
 	float oz,
+	uint32_t group_tag,
 	char const *tag_path)
 {
 	struct scenario *scen = global_scenario_try_and_get();
@@ -761,154 +708,100 @@ static long find_default_object_by_index_or_near(
 			if (sobj)
 			{
 				long exact = find_default_object_near(
-					sobj->position.x, sobj->position.y, sobj->position.z, tag_path);
+					sobj->position.x, sobj->position.y, sobj->position.z, group_tag, tag_path);
 				if (exact != NONE)
 					return exact;
 			}
 		}
 	}
-	return find_default_object_near(ox, oy, oz, tag_path);
+	return find_default_object_near(ox, oy, oz, group_tag, tag_path);
 }
 
-static void update_scenario_equipment_edit(
-	int16_t scen_cat,
-	int16_t block_idx,
-	float ox,
-	float oy,
-	float oz,
-	float nx,
-	float ny,
-	float nz,
-	float nyaw,
-	int deleted)
+static boolean forge_edit_is_equipment(short category, uint32_t group)
 {
-	struct scenario *scen = global_scenario_try_and_get();
-	long si;
+	return category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT ||
+		(category == FORGE_SCEN_CAT_NONE && (group == 'weap' || group == 'eqip' || group == 'itmc'));
+}
 
-	if (!scen)
-		return;
-	if (scen_cat == FORGE_SCEN_CAT_NETGAME_EQUIPMENT &&
-		block_idx >= 0 && (long)block_idx < scen->netgame_equipment.count)
-	{
-		struct scenario_netgame_equipment *eq = TAG_BLOCK_GET_ELEMENT(
-			&scen->netgame_equipment, (long)block_idx, struct scenario_netgame_equipment);
-		if (deleted)
-		{
-			eq->item_collection.index = NONE;
-			eq->position.x = -99999.0f;
-			eq->position.y = -99999.0f;
-			eq->position.z = -99999.0f;
-		}
-		else
-		{
-			eq->position.x = nx;
-			eq->position.y = ny;
-			eq->position.z = nz;
-			eq->facing = nyaw;
-		}
-		return;
-	}
+/* Match legacy edits against the original positions even after another
+placement has moved. Indexed edits refer directly to the scenario block. */
+static long equipment_edit_index(struct tag_block const *original, struct forge_default_object_edit const *edit)
+{
+	struct scenario_netgame_equipment const *items = original->address;
+	long i;
 
-	for (si = 0; si < scen->netgame_equipment.count; si++)
+	if (edit->scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT && edit->scenario_block_index >= 0)
+		return VALID_INDEX(edit->scenario_block_index, original->count) ? edit->scenario_block_index : NONE;
+	for (i = 0; i < original->count; i++)
 	{
-		struct scenario_netgame_equipment *eq = TAG_BLOCK_GET_ELEMENT(
-			&scen->netgame_equipment, si, struct scenario_netgame_equipment);
-		float dx = eq->position.x - ox;
-		float dy = eq->position.y - oy;
-		float dz = eq->position.z - oz;
+		float dx = items[i].position.x - edit->orig_x;
+		float dy = items[i].position.y - edit->orig_y;
+		float dz = items[i].position.z - edit->orig_z;
 		if (dx * dx + dy * dy + dz * dz < 16.0f)
-		{
-			if (deleted)
-			{
-				eq->item_collection.index = NONE;
-				eq->position.x = -99999.0f;
-				eq->position.y = -99999.0f;
-				eq->position.z = -99999.0f;
-			}
-			else
-			{
-				eq->position.x = nx;
-				eq->position.y = ny;
-				eq->position.z = nz;
-				eq->facing = nyaw;
-			}
-			break;
-		}
+			return i;
 	}
+	return NONE;
 }
 
-static void apply_scenario_spawns(void)
+/* Each start has four game-type slots. The five standard modes together use
+the engine's all-modes entry. An unassigned team can start on either side. */
+static void apply_scenario_spawns(struct scenario *scen)
 {
-	struct scenario *scen = global_scenario_try_and_get();
-	int count = s_spawn_count;
-	static struct encounter_player_starting_location s_sp_buf[FORGE_SIDECAR_MAX_SPAWNS];
-	int i;
+	static struct player_starting_location starts[2 * FORGE_SIDECAR_MAX_SPAWNS];
+	int i, count = 0;
 
-	if (!scen || !s_replace_spawns || count <= 0)
+	if (!s_spawn_count)
 		return;
-	if (count > FORGE_SIDECAR_MAX_SPAWNS)
-		count = FORGE_SIDECAR_MAX_SPAWNS;
-
-	memset(s_sp_buf, 0, sizeof(s_sp_buf));
-	for (i = 0; i < count; i++)
+	memset(starts, 0, sizeof(starts));
+	for (i = 0; i < s_spawn_count; i++)
 	{
-		int16_t td = s_spawns[i].team_index;
-		s_sp_buf[i].position.x = s_spawns[i].x;
-		s_sp_buf[i].position.y = s_spawns[i].y;
-		s_sp_buf[i].position.z = s_spawns[i].z;
-		s_sp_buf[i].facing = s_spawns[i].yaw;
-		s_sp_buf[i].team_index = (td >= 0 && td < 2) ? td : 0;
-		if (s_spawns[i].gametype_flags == 0x0001u)
-			s_sp_buf[i].game_types[0] = 1;
-		else if (s_spawns[i].gametype_flags == 0x0002u)
-			s_sp_buf[i].game_types[0] = 2;
-		else if (s_spawns[i].gametype_flags == 0x0004u)
-			s_sp_buf[i].game_types[0] = 3;
-		else if (s_spawns[i].gametype_flags == 0x0008u)
-			s_sp_buf[i].game_types[0] = 4;
-		else if (s_spawns[i].gametype_flags == 0x0010u)
-			s_sp_buf[i].game_types[0] = 5;
-		else
-			s_sp_buf[i].game_types[0] = 12;
-	}
-	scen->players.address = s_sp_buf;
-	scen->players.count = count;
+		struct forge_sidecar_spawn const *spawn = &s_spawns[i];
+		struct player_starting_location *start = &starts[count];
+		unsigned int modes = spawn->gametype_flags & 31u;
+		int mode, slot = 0;
 
-	/* Relocate already-spawned players onto initial custom spawns */
-	if (game_connection() != _game_connection_network_client && player_data)
-	{
-		long p_idx;
-		int sp_cursor = 0;
-		for (p_idx = data_next_index(player_data, NONE);
-			 p_idx != NONE;
-			 p_idx = data_next_index(player_data, p_idx))
+		if (spawn->gametype_flags && !modes && game_engine_running())
+			continue;
+		start->position.x = spawn->x;
+		start->position.y = spawn->y;
+		start->position.z = spawn->z;
+		start->facing = spawn->yaw;
+		start->team_index = spawn->team_index;
+		if (game_engine_running())
 		{
-			struct player_datum *player = (struct player_datum *)datum_get(player_data, p_idx);
-			if (player && player->unit_index != NONE)
-			{
-				struct forge_sidecar_spawn const *sp = &s_spawns[sp_cursor % count];
-				real_point3d pos;
-				real_vector3d fwd;
-				real_vector3d up;
-				pos.x = sp->x;
-				pos.y = sp->y;
-				pos.z = sp->z + 0.05f;
-				euler_to_forward_up(sp->yaw, 0.0f, 0.0f, &fwd, &up);
-				object_set_position(player->unit_index, &pos, &fwd, &up);
-				sp_cursor++;
-			}
+			if (!spawn->gametype_flags || modes == 31u)
+				start->game_types[0] = 12; /* _game_engine_all */
+			else
+				for (mode = game_engine_ctf; mode <= game_engine_race; mode++)
+					if (modes & (1u << (mode - 1)))
+						start->game_types[slot++] = (short)mode;
+		}
+		count++;
+		if (spawn->team_index == NONE && game_engine_has_teams())
+		{
+			start->team_index = _team_red;
+			starts[count] = *start;
+			starts[count++].team_index = _team_blue;
 		}
 	}
+	s_original_spawns = scen->players;
+	scen->players.address = starts;
+	scen->players.count = count;
 }
 
-static void apply_scenario_netgame_flags(void)
+int forge_sidecar_uses_team_starts(void)
 {
-	struct scenario *scen = global_scenario_try_and_get();
+	return s_spawn_count > 0 && game_engine_has_teams();
+}
+
+static void apply_scenario_netgame_flags(struct scenario *scen)
+{
 	int count = s_flag_count;
-	static struct scenario_netgame_flag s_nf_buf[FORGE_SIDECAR_MAX_FLAGS];
+	static struct scenario_netgame_flag s_nf_buf[FORGE_SIDECAR_MAX_FLAGS + 2];
+	boolean ctf_base[2] = { FALSE, FALSE };
 	int i;
 
-	if (!scen || !s_replace_flags)
+	if (!count)
 		return;
 	if (count > FORGE_SIDECAR_MAX_FLAGS)
 		count = FORGE_SIDECAR_MAX_FLAGS;
@@ -922,7 +815,26 @@ static void apply_scenario_netgame_flags(void)
 		s_nf_buf[i].facing = s_flags[i].yaw;
 		s_nf_buf[i].type = s_flags[i].type;
 		s_nf_buf[i].team_index = s_flags[i].team_designator;
+		if (s_nf_buf[i].type == _netgame_flag_ctf_flag && VALID_INDEX(s_nf_buf[i].team_index, 2))
+			ctf_base[s_nf_buf[i].team_index] = TRUE;
 	}
+	/* CTF caches both bases at startup. A sidecar may only supply teleporters
+	or move one base, so retain the map's base for each unspecified team. */
+	if (game_engine_running() && game_engine_get_variant()->game_engine_index == game_engine_ctf)
+	{
+		for (i = 0; i < scen->netgame_flags.count; i++)
+		{
+			struct scenario_netgame_flag *flag = TAG_BLOCK_GET_ELEMENT(
+				&scen->netgame_flags, i, struct scenario_netgame_flag);
+			if (flag->type == _netgame_flag_ctf_flag && VALID_INDEX(flag->team_index, 2) &&
+				!ctf_base[flag->team_index])
+			{
+				s_nf_buf[count++] = *flag;
+				ctf_base[flag->team_index] = TRUE;
+			}
+		}
+	}
+	s_original_flags = scen->netgame_flags;
 	scen->netgame_flags.address = s_nf_buf;
 	scen->netgame_flags.count = count;
 }
@@ -1160,6 +1072,22 @@ static int forge_sidecar_parse_prespawn_data(
 				out_defs[didx].group_id = (uint8_t)forge_clamp_int((int)gid, 0, 255);
 			}
 		}
+		else if (strncmp(line, "SPAWN|", 6) == 0)
+		{
+			struct forge_sidecar_spawn sp;
+			if (s_spawn_count < FORGE_SIDECAR_MAX_SPAWNS && forge_sidecar_parse_spawn_line(line, &sp))
+			{
+				s_spawns[s_spawn_count++] = sp;
+			}
+		}
+		else if (strncmp(line, "NETGAME_FLAG|", 13) == 0)
+		{
+			struct forge_sidecar_netgame_flag nf;
+			if (s_flag_count < FORGE_SIDECAR_MAX_FLAGS && forge_sidecar_parse_flag_line(line, &nf))
+			{
+				s_flags[s_flag_count++] = nf;
+			}
+		}
 	}
 
 	*out_clear_stock = clear_stock;
@@ -1169,18 +1097,11 @@ static int forge_sidecar_parse_prespawn_data(
 
 static void parse_and_apply_sidecar(char const *text_buf)
 {
-	static struct forge_default_object_edit s_parsed_defs[FORGE_MAX_DEFAULT_OBJECT_EDITS];
-	int parsed_def_count = 0;
-	int clear_stock = 0;
 	char const *cur = text_buf;
 	char line[512];
 	int in_forge_state = 0;
 	int last_obj_idx = -1;
 	int i;
-
-	forge_sidecar_parse_prespawn_data(
-		text_buf, &clear_stock, s_parsed_defs, FORGE_MAX_DEFAULT_OBJECT_EDITS, &parsed_def_count);
-	s_runtime_clear_stock = clear_stock;
 
 	while (*cur)
 	{
@@ -1266,63 +1187,39 @@ static void parse_and_apply_sidecar(char const *text_buf)
 				apply_sidecar_physics_flags(s_instances[last_obj_idx].object_index, (uint8_t)pmode);
 			}
 		}
-		else if (strncmp(line, "SPAWN|", 6) == 0)
-		{
-			struct forge_sidecar_spawn sp;
-			if (s_spawn_count < FORGE_SIDECAR_MAX_SPAWNS && forge_sidecar_parse_spawn_line(line, &sp))
-			{
-				s_replace_spawns = 1;
-				s_spawns[s_spawn_count++] = sp;
-			}
-		}
-		else if (strncmp(line, "NETGAME_FLAG|", 13) == 0)
-		{
-			struct forge_sidecar_netgame_flag nf;
-			if (s_flag_count < FORGE_SIDECAR_MAX_FLAGS && forge_sidecar_parse_flag_line(line, &nf))
-			{
-				s_replace_flags = 1;
-				s_flags[s_flag_count++] = nf;
-			}
-		}
 	}
 
 	/* Apply DEFAULT_EDIT overrides after all DEFAULT_INDEX / DEFAULT_PROPS lines are parsed. */
-	for (i = 0; i < parsed_def_count; i++)
+	for (i = 0; i < s_parsed_def_count; i++)
 	{
 		struct forge_default_object_edit const *ed = &s_parsed_defs[i];
 		long found_oidx;
 
-		update_scenario_equipment_edit(
-			ed->scenario_category, ed->scenario_block_index,
-			ed->orig_x, ed->orig_y, ed->orig_z,
-			ed->new_x, ed->new_y, ed->new_z, ed->new_yaw,
-			ed->deleted);
-
+		/* Deleted equipment is suppressed before the gametype creates its item. */
+		if (ed->deleted && forge_edit_is_equipment(ed->scenario_category, ed->group_tag))
+			continue;
 		if (ed->deleted)
 		{
-			if (s_deleted_eq_count < FORGE_MAX_DEFAULT_OBJECT_EDITS)
-			{
-				s_deleted_eq[s_deleted_eq_count].scenario_category = ed->scenario_category;
-				s_deleted_eq[s_deleted_eq_count].scenario_block_index = ed->scenario_block_index;
-				s_deleted_eq[s_deleted_eq_count].orig_x = ed->orig_x;
-				s_deleted_eq[s_deleted_eq_count].orig_y = ed->orig_y;
-				s_deleted_eq[s_deleted_eq_count].orig_z = ed->orig_z;
-				s_deleted_eq_count++;
-			}
+			/* Indexed stock placements were already suppressed before creation. */
+			if (ed->scenario_block_index >= 0 && ed->scenario_category != FORGE_SCEN_CAT_NONE)
+				continue;
 			found_oidx = find_default_object_by_index_or_near(
 				ed->scenario_category, ed->scenario_block_index,
-				ed->orig_x, ed->orig_y, ed->orig_z, ed->tag_path);
+				ed->orig_x, ed->orig_y, ed->orig_z, ed->group_tag, ed->tag_path);
 			if (found_oidx != NONE)
 				object_delete(found_oidx);
 			continue;
 		}
 
-		if (clear_stock)
+		if (s_prespawn_clear_stock)
 			continue;
 
-		found_oidx = find_default_object_by_index_or_near(
-			ed->scenario_category, ed->scenario_block_index,
-			ed->orig_x, ed->orig_y, ed->orig_z, ed->tag_path);
+		if (ed->scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT)
+			found_oidx = find_default_object_near(ed->new_x, ed->new_y, ed->new_z, ed->group_tag, ed->tag_path);
+		else
+			found_oidx = find_default_object_by_index_or_near(
+				ed->scenario_category, ed->scenario_block_index,
+				ed->orig_x, ed->orig_y, ed->orig_z, ed->group_tag, ed->tag_path);
 		if (found_oidx != NONE && s_instance_count < FORGE_SIDECAR_MAX_INSTANCES)
 		{
 			int idx = s_instance_count++;
@@ -1350,9 +1247,6 @@ static void parse_and_apply_sidecar(char const *text_buf)
 				ed->new_yaw, ed->new_pitch, ed->new_roll, ed->physics_mode);
 		}
 	}
-
-	apply_scenario_spawns();
-	apply_scenario_netgame_flags();
 }
 
 static char *load_verified_sidecar_for_leaf(
@@ -1360,7 +1254,11 @@ static char *load_verified_sidecar_for_leaf(
 	size_t *out_len,
 	int *out_used_prev)
 {
-	static char const *const folders[2] = {"custom_maps\\", "maps\\"};
+	char const *const folders[] = {
+		CUSTOM_EDITION_MAP_DIRECTORY,
+		custom_edition_install_present() ? CUSTOM_EDITION_INSTALL_MAP_DIRECTORY : NULL,
+		"d:\\maps\\"
+	};
 	int f_i;
 
 	if (out_len)
@@ -1370,16 +1268,16 @@ static char *load_verified_sidecar_for_leaf(
 	if (!forge_validate_map_leaf(leaf))
 		return NULL;
 
-	for (f_i = 0; f_i < 2; f_i++)
+	for (f_i = 0; f_i < (int)NUMBEROF(folders); f_i++)
 	{
 		char xbox_path[256];
-		char host_path[512];
 		size_t sz = 0;
 		char *buf;
 
+		if (!folders[f_i])
+			continue;
 		snprintf(xbox_path, sizeof(xbox_path), "%s%s.txt", folders[f_i], leaf);
-		platform_translate_path(xbox_path, host_path, sizeof(host_path));
-		buf = read_entire_text_file(host_path, &sz);
+		buf = read_entire_text_file(xbox_path, &sz);
 		if (buf)
 		{
 			if (strstr(buf, "[ForgeState]") != NULL && forge_sidecar_verify_checksum(buf, sz))
@@ -1392,8 +1290,7 @@ static char *load_verified_sidecar_for_leaf(
 
 			/* Primary file exists but failed integrity/header validation; try .prev backup. */
 			snprintf(xbox_path, sizeof(xbox_path), "%s%s.txt.prev", folders[f_i], leaf);
-			platform_translate_path(xbox_path, host_path, sizeof(host_path));
-			buf = read_entire_text_file(host_path, &sz);
+			buf = read_entire_text_file(xbox_path, &sz);
 			if (buf)
 			{
 				if (strstr(buf, "[ForgeState]") != NULL && forge_sidecar_verify_checksum(buf, sz))
@@ -1410,35 +1307,6 @@ static char *load_verified_sidecar_for_leaf(
 		}
 	}
 	return NULL;
-}
-
-static void try_load_active_sidecar(void)
-{
-	char const *leaf;
-	char *buf = NULL;
-	size_t sz = 0;
-	int used_prev = 0;
-
-	if (s_pending_sidecar_leaf[0])
-		leaf = s_pending_sidecar_leaf;
-	else
-		leaf = leaf_from_path(s_active_map_name);
-
-	if (!leaf || !leaf[0] || _stricmp(leaf, "ui") == 0 || !forge_validate_map_leaf(leaf))
-	{
-		s_pending_sidecar_leaf[0] = '\0';
-		return;
-	}
-
-	buf = load_verified_sidecar_for_leaf(leaf, &sz, &used_prev);
-	s_pending_sidecar_leaf[0] = '\0';
-	if (!buf)
-		return;
-
-	if (used_prev)
-		fprintf(stderr, "[Forge] Warning: primary sidecar '%s.txt' failed validation; loaded '.prev' backup.\n", leaf);
-	parse_and_apply_sidecar(buf);
-	free(buf);
 }
 
 static void step_sidecar_instances(void)
@@ -1517,68 +1385,109 @@ static void step_sidecar_instances(void)
 
 /* ---------- public API */
 
-void forge_sidecar_menu_loaded(char const *map_name)
+static boolean forge_sidecar_local(void)
 {
-	char const *leaf;
-	char const *active_leaf;
-
-	reset_sidecar_runtime();
-	if (!map_name)
-	{
-		s_active_map_name[0] = '\0';
-		return;
-	}
-	snprintf(s_active_map_name, sizeof(s_active_map_name), "%s", map_name);
-	leaf = leaf_from_path(map_name);
-	if (_stricmp(leaf, "ui") == 0)
-	{
-		s_pending_sidecar_leaf[0] = '\0';
-		return;
-	}
-
-	active_leaf = s_pending_sidecar_leaf[0] ? s_pending_sidecar_leaf : leaf;
-	if (game_connection() != _game_connection_network_client &&
-		forge_validate_map_leaf(active_leaf))
-	{
-		static struct forge_default_object_edit s_pre_defs[FORGE_MAX_DEFAULT_OBJECT_EDITS];
-		size_t sz = 0;
-		int used_prev = 0;
-		char *buf = load_verified_sidecar_for_leaf(active_leaf, &sz, &used_prev);
-		(void)used_prev;
-		if (buf)
-		{
-			int clear_stock = 0;
-			int def_count = 0;
-			int i;
-
-			forge_sidecar_parse_prespawn_data(
-				buf, &clear_stock, s_pre_defs, FORGE_MAX_DEFAULT_OBJECT_EDITS, &def_count);
-			s_prespawn_active = 1;
-			s_prespawn_clear_stock = clear_stock;
-			s_prespawn_delete_count = 0;
-			for (i = 0; i < def_count && s_prespawn_delete_count < FORGE_MAX_DEFAULT_OBJECT_EDITS; i++)
-			{
-				if (!s_pre_defs[i].deleted)
-					continue;
-				s_prespawn_deletes[s_prespawn_delete_count].group_tag = s_pre_defs[i].group_tag;
-				s_prespawn_deletes[s_prespawn_delete_count].scenario_category = s_pre_defs[i].scenario_category;
-				s_prespawn_deletes[s_prespawn_delete_count].scenario_block_index = s_pre_defs[i].scenario_block_index;
-				s_prespawn_deletes[s_prespawn_delete_count].orig_x = s_pre_defs[i].orig_x;
-				s_prespawn_deletes[s_prespawn_delete_count].orig_y = s_pre_defs[i].orig_y;
-				s_prespawn_deletes[s_prespawn_delete_count].orig_z = s_pre_defs[i].orig_z;
-				snprintf(
-					s_prespawn_deletes[s_prespawn_delete_count].tag_path,
-					sizeof(s_prespawn_deletes[s_prespawn_delete_count].tag_path),
-					"%s", s_pre_defs[i].tag_path);
-				s_prespawn_delete_count++;
-			}
-			free(buf);
-		}
-	}
+	if (game_connection() == _game_connection_network_client)
+		return FALSE;
+	if (global_network_game_server_get() || game_connection() == _game_connection_network_server)
+		return network_game_is_splitscreen_local();
+	return game_connection() == _game_connection_local;
 }
 
-void forge_sidecar_menu_unloaded(void)
+void forge_sidecar_clear_selection(void)
 {
+	s_selected_sidecar_leaf[0] = 0;
+	s_selected_base[0] = 0;
+}
+
+void forge_sidecar_prepare_map(char const *map_name)
+{
+	struct scenario *scen = global_scenario_try_and_get();
+	char const *leaf = leaf_from_path(map_name);
+	char base_map[256];
+	int used_prev = 0;
+	int i;
+
+	reset_sidecar_runtime();
+	if (!scen || !forge_sidecar_local() || !_stricmp(leaf, "ui"))
+	{
+		forge_sidecar_clear_selection();
+		return;
+	}
+	if (s_selected_base[0] && _stricmp(s_selected_base, map_name))
+		forge_sidecar_clear_selection();
+	if (s_selected_sidecar_leaf[0])
+		leaf = s_selected_sidecar_leaf;
+	s_round_text = load_verified_sidecar_for_leaf(leaf, NULL, &used_prev);
+	if (!s_round_text)
+		return;
+	/* Same-named files in different map families can refer to different levels. */
+	if (sidecar_read_base_map(s_round_text, base_map, sizeof(base_map)) &&
+		_stricmp(base_map, leaf_from_path(base_map) == base_map ? leaf_from_path(map_name) : map_name))
+	{
+		free(s_round_text);
+		s_round_text = NULL;
+		return;
+	}
+	if (used_prev)
+		fprintf(stderr, "[Forge] Using the previous sidecar for %s.\n", leaf);
+	forge_sidecar_parse_prespawn_data(s_round_text, &s_prespawn_clear_stock, s_parsed_defs,
+		FORGE_MAX_DEFAULT_OBJECT_EDITS, &s_parsed_def_count);
+	s_prespawn_active = TRUE;
+	for (i = 0; i < s_parsed_def_count; i++)
+	{
+		struct forge_default_object_edit const *edit = &s_parsed_defs[i];
+
+		long index;
+		struct scenario_netgame_equipment *item;
+
+		if (!forge_edit_is_equipment(edit->scenario_category, edit->group_tag))
+			continue;
+		index = equipment_edit_index(s_round_equipment ? &s_original_equipment : &scen->netgame_equipment, edit);
+		if (index == NONE)
+			continue;
+		/* Resolve deletions to a single placement before the first item spawns. */
+		s_parsed_defs[i].scenario_category = FORGE_SCEN_CAT_NETGAME_EQUIPMENT;
+		s_parsed_defs[i].scenario_block_index = (short)index;
+		if (edit->deleted)
+			continue;
+		if (!s_round_equipment)
+		{
+			size_t bytes = scen->netgame_equipment.count * sizeof(*s_round_equipment);
+			s_round_equipment = malloc(bytes);
+			if (!s_round_equipment)
+				continue;
+			s_original_equipment = scen->netgame_equipment;
+			memcpy(s_round_equipment, scen->netgame_equipment.address, bytes);
+			scen->netgame_equipment.address = s_round_equipment;
+		}
+		item = &s_round_equipment[index];
+		item->position.x = edit->new_x;
+		item->position.y = edit->new_y;
+		item->position.z = edit->new_z;
+		item->facing = edit->new_yaw;
+	}
+	apply_scenario_spawns(scen);
+	apply_scenario_netgame_flags(scen);
+}
+
+void forge_sidecar_dispose_map(void)
+{
+	struct scenario *scen = global_scenario_try_and_get();
+
+	if (scen && s_spawn_count)
+		scen->players = s_original_spawns;
+	if (scen && s_flag_count)
+		scen->netgame_flags = s_original_flags;
+	if (s_round_equipment)
+	{
+		if (scen)
+			scen->netgame_equipment = s_original_equipment;
+		free(s_round_equipment);
+		s_round_equipment = NULL;
+	}
+	free(s_round_text);
+	s_round_text = NULL;
 	reset_sidecar_runtime();
 }
 
@@ -1586,61 +1495,75 @@ boolean forge_sidecar_choose_multiplayer_map(short level_index)
 {
 	short display_index = custom_edition_maps_level_display_index(level_index);
 	char const *level_name = custom_edition_maps_level_name(display_index);
+	char const *leaf;
+	char base_map[256];
+	char *buf;
+	boolean chosen;
 
-	s_pending_sidecar_leaf[0] = '\0';
-	if (display_index >= 0x4000 && level_name && level_name[0] &&
-		forge_validate_map_leaf(leaf_from_path(level_name)))
+	if (!level_name || display_index < 0x4000)
+		return ui_widget_port_multiplayer_map_choose(level_index);
+	leaf = leaf_from_path(level_name);
+	buf = load_verified_sidecar_for_leaf(leaf, NULL, NULL);
+	if (!buf)
 	{
-		char xbox_txt[512];
-		char host_txt[512];
-		char *buf;
-
-		snprintf(xbox_txt, sizeof(xbox_txt), "%s.txt", level_name);
-		platform_translate_path(xbox_txt, host_txt, sizeof(host_txt));
-		buf = read_entire_text_file(host_txt, NULL);
-		if (buf)
-		{
-			char base_map[256];
-			if (sidecar_read_base_map(buf, base_map, sizeof(base_map)))
-			{
-				char const *const *names = NULL;
-				short last_used = 0;
-				short total = ui_widget_port_multiplayer_maps(&names, &last_used);
-				short xbox_cnt = (short)(total - custom_edition_maps_count(FALSE));
-				short base_idx = find_mp_level_index(names, total, xbox_cnt, level_index, base_map);
-
-				free(buf);
-				if (base_idx != NONE)
-				{
-					snprintf(s_pending_sidecar_leaf, sizeof(s_pending_sidecar_leaf), "%s", leaf_from_path(level_name));
-					return ui_widget_port_multiplayer_map_choose(base_idx);
-				}
-			}
-			else
-			{
-				free(buf);
-			}
-		}
+		if (!custom_edition_maps_sidecar_only(display_index))
+			return ui_widget_port_multiplayer_map_choose(level_index);
+		display_error_text_deferred(L"The Forge sidecar could not be read.", NONE);
+		return FALSE;
 	}
-	return ui_widget_port_multiplayer_map_choose(level_index);
+	chosen = sidecar_read_base_map(buf, base_map, sizeof(base_map));
+	free(buf);
+	if (!chosen && !custom_edition_maps_sidecar_only(display_index))
+		return ui_widget_port_multiplayer_map_choose(level_index);
+	if (!forge_sidecar_local())
+	{
+		if (!custom_edition_maps_sidecar_only(display_index))
+			return ui_widget_port_multiplayer_map_choose(level_index);
+		display_error_text_deferred(L"Forge sidecars can only be played locally.", NONE);
+		return FALSE;
+	}
+	if (chosen && mcc_level_name(base_map))
+	{
+		short index = mcc_maps_find(base_map);
+		char const *mcc_name = mcc_maps_level_name(index);
+
+		chosen = mcc_name && ui_widget_port_mcc_multiplayer_map_choose(mcc_name);
+		if (chosen)
+			snprintf(s_selected_base, sizeof(s_selected_base), "%s", mcc_name);
+	}
+	else if (chosen)
+	{
+		char const *const *names;
+		short total = ui_widget_port_multiplayer_maps(&names, NULL);
+		short base = find_mp_level_index(names, total, base_map);
+
+		chosen = base != NONE && ui_widget_port_multiplayer_map_choose(base);
+		if (chosen)
+			snprintf(s_selected_base, sizeof(s_selected_base), "%s", names[base]);
+	}
+	if (!chosen)
+	{
+		display_error_text_deferred(L"The base map for this Forge sidecar is unavailable.", NONE);
+		return FALSE;
+	}
+	snprintf(s_selected_sidecar_leaf, sizeof(s_selected_sidecar_leaf), "%s", leaf);
+	return TRUE;
 }
 
 void forge_sidecar_tick(void)
 {
-	if (!global_scenario_try_and_get() || main_menu_is_active())
+	if (!s_prespawn_active)
 		return;
-	if (game_connection() == _game_connection_network_client)
-		return;
-
-	if (!s_sidecar_applied)
+	if (s_round_text)
 	{
 		if (game_time_get() < 1)
 			return;
-		s_sidecar_applied = 1;
-		try_load_active_sidecar();
-		return;
+		parse_and_apply_sidecar(s_round_text);
+		free(s_round_text);
+		s_round_text = NULL;
 	}
-	step_sidecar_instances();
+	else
+		step_sidecar_instances();
 }
 
 int forge_sidecar_should_skip_scenario_object(
@@ -1662,7 +1585,6 @@ int forge_sidecar_should_skip_scenario_object(
 	int16_t scen_cat = FORGE_SCEN_CAT_NONE;
 	int16_t block_idx = -1;
 	long def_idx = NONE;
-	char const *tag_path = NULL;
 	int m_i;
 	int i;
 
@@ -1704,13 +1626,13 @@ int forge_sidecar_should_skip_scenario_object(
 	{
 		def_idx = TAG_BLOCK_GET_ELEMENT(
 			palette, scenario_object->palette_entry_index, struct scenario_object_palette_entry)->reference.index;
-		if (def_idx != NONE)
-			tag_path = tag_get_name(def_idx);
 	}
 
-	for (i = 0; i < s_prespawn_delete_count; i++)
+	for (i = 0; i < s_parsed_def_count; i++)
 	{
-		struct forge_prespawn_default_delete const *d = &s_prespawn_deletes[i];
+		struct forge_default_object_edit const *d = &s_parsed_defs[i];
+		if (!d->deleted || forge_edit_is_equipment(d->scenario_category, d->group_tag))
+			continue;
 		if (d->scenario_category >= 0 && d->scenario_block_index >= 0)
 		{
 			if (d->scenario_category == scen_cat && d->scenario_block_index == block_idx)
@@ -1721,7 +1643,7 @@ int forge_sidecar_should_skip_scenario_object(
 			float dx = scenario_object->position.x - d->orig_x;
 			float dy = scenario_object->position.y - d->orig_y;
 			float dz = scenario_object->position.z - d->orig_z;
-			if (tag_path && d->tag_path[0] && _stricmp(tag_path, d->tag_path) != 0)
+			if (!forge_edit_matches_tag(def_idx, d->group_tag, d->tag_path))
 				continue;
 			if (dx * dx + dy * dy <= 36.0f && (float)fabs((double)dz) <= 12.0f)
 				return 1;
@@ -1730,54 +1652,18 @@ int forge_sidecar_should_skip_scenario_object(
 	return 0;
 }
 
-int forge_sidecar_should_skip_netgame_equipment_spawn(
-	long equipment_block_index,
-	long definition_index,
-	void const *position)
+int forge_sidecar_should_skip_netgame_equipment_spawn(long equipment_block_index)
 {
-	real_point3d const *pos = (real_point3d const *)position;
 	int i;
 
-	(void)definition_index;
-	if (s_prespawn_clear_stock || s_runtime_clear_stock)
-		return 1;
-	if (!pos)
-		return 0;
-
-	for (i = 0; i < s_prespawn_delete_count; i++)
+	if (s_prespawn_clear_stock)
+		return TRUE;
+	for (i = 0; i < s_parsed_def_count; i++)
 	{
-		struct forge_prespawn_default_delete const *d = &s_prespawn_deletes[i];
-		if (d->scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT && d->scenario_block_index >= 0)
-		{
-			if ((long)d->scenario_block_index == equipment_block_index)
-				return 1;
-		}
-		else if (d->scenario_category == FORGE_SCEN_CAT_NONE)
-		{
-			float dx = pos->x - d->orig_x;
-			float dy = pos->y - d->orig_y;
-			float dz = pos->z - d->orig_z;
-			if (dx * dx + dy * dy + dz * dz < 16.0f)
-				return 1;
-		}
+		struct forge_default_object_edit const *edit = &s_parsed_defs[i];
+		if (edit->deleted && edit->scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT &&
+			edit->scenario_block_index == equipment_block_index)
+			return TRUE;
 	}
-
-	for (i = 0; i < s_deleted_eq_count; i++)
-	{
-		if (s_deleted_eq[i].scenario_category == FORGE_SCEN_CAT_NETGAME_EQUIPMENT &&
-			s_deleted_eq[i].scenario_block_index >= 0)
-		{
-			if ((long)s_deleted_eq[i].scenario_block_index == equipment_block_index)
-				return 1;
-		}
-		else if (s_deleted_eq[i].scenario_category == FORGE_SCEN_CAT_NONE)
-		{
-			float dx = pos->x - s_deleted_eq[i].orig_x;
-			float dy = pos->y - s_deleted_eq[i].orig_y;
-			float dz = pos->z - s_deleted_eq[i].orig_z;
-			if (dx * dx + dy * dy + dz * dz < 16.0f)
-				return 1;
-		}
-	}
-	return 0;
+	return FALSE;
 }
