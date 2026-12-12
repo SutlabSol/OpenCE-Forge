@@ -61,6 +61,12 @@ def generated(fault=None):
         function(m3d, "forge_item_unbury_decide_pass"),
         function(m3d, "forge_compute_nudge_delta"),
         function(m3d, "forge_compute_nudge_angle_step"),
+        function(m3d, "forge_vehicle_min_separation"),
+        function(m3d, "forge_spheres_overlap_3d"),
+        function(m3d, "forge_compute_vehicle_copy_candidate_offset"),
+        function(m3d, "forge_copy_action_mode"),
+        function(m3d, "forge_should_follow_camera_yaw"),
+        function(m3d, "forge_should_mouse_rotate_held"),
         function(m3d, "forge_hold_to_delete_tick"),
         function(rt, "forge_compute_catalog_hash"),
         function(rt, "forge_append_runtime_tag_instance"),
@@ -73,7 +79,7 @@ def generated(fault=None):
 @pytest.mark.parametrize("case", [
     "euler", "gametype", "hash", "input_suppress",
     "phased_flags", "grab_clamp", "item_unbury", "nudge_math", "hold_delete",
-    "tag_table_and_limits",
+    "tag_table_and_limits", "vehicle_copy_offset", "copy_stamp_mode", "nudge_rotation_lock",
 ])
 def test_case(case):
     status, output = run(build("forge_editor", generated()), case)
@@ -93,6 +99,10 @@ def test_case(case):
       'dx = (float)axis_x * step_size;'), 'nudge_math'),
     (('if (*io_timer >= 0.5f)', 'if (*io_timer >= 0.05f)'), 'hold_delete'),
     (('s_dyn_tags.saved_base_instances = instances;', 's_dyn_tags.saved_base_instances = NULL;'), 'tag_table_and_limits'),
+    (('horiz_sep = r * 2.15f + 0.45f;', 'horiz_sep = r * 0.5f;'), 'vehicle_copy_offset'),
+    (('return (grabbed_live_idx >= 0) ? 2 : 1;', 'return 1;'), 'copy_stamp_mode'),
+    (('(grabbed_live_idx >= 0 && held_facing_mode != 0 && !nudge_mode_active)',
+      '(grabbed_live_idx >= 0 && held_facing_mode != 0)'), 'nudge_rotation_lock'),
 ])
 def test_negative_control(fault, case):
     status, output = run(build("forge_editor", generated(fault)), case)

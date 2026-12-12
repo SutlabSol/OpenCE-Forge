@@ -175,6 +175,7 @@ int main(int argc, char **argv)
 		CHECK(s_dyn_tags.saved_base_instances == base_tags && s_dyn_tags.saved_base_count == 4,
 			"saved_base_instances must preserve original base table");
 
+		/* Calling cleanup must restore exact base pointer and count */
 		cur_ptr = cache_files_tag_instances(&cur_cnt);
 		CHECK(cur_ptr != base_tags && cur_cnt == 6, "active table must point to grown allocation before unload");
 		forge_runtime_on_map_unload_test_table();
@@ -182,6 +183,51 @@ int main(int argc, char **argv)
 			"map unload must restore base tag instances without dangling pointers");
 		CHECK(s_dyn_tags.allocated_instances == NULL && s_test_heap_count == 0,
 			"map unload must free dynamic tag arrays and tracked names");
+	}
+	else CASE("vehicle_copy_offset")
+	{
+		float min_small = forge_vehicle_min_separation(0.5f);
+		float min_hog = forge_vehicle_min_separation(1.8f);
+		float min_pelican = forge_vehicle_min_separation(8.0f);
+		int c;
+
+		CHECK(fabsf(min_small - 2.4f) < 1e-4f, "small radius clamps min separation to >= 2.4");
+		CHECK(fabsf(min_hog - (1.8f * 1.85f)) < 1e-4f, "warthog radius scales separation");
+		CHECK(fabsf(min_pelican - (4.0f * 1.85f)) < 1e-4f, "huge radius clamps at 4.0 * 1.85");
+		for (c = 0; c < 5; c++)
+		{
+			float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+			CHECK(forge_compute_vehicle_copy_candidate_offset(0.7f, 1.8f, c, &ox, &oy, &oz) == 1,
+				"valid candidate returns 1");
+			CHECK(!forge_spheres_overlap_3d(0.0f, 0.0f, 0.0f, ox, oy, oz, min_hog),
+				"candidate offset must clear source vehicle bounding sphere");
+		}
+		CHECK(forge_compute_vehicle_copy_candidate_offset(0.0f, 1.8f, 5, &min_small, &min_hog, &min_pelican) == 0,
+			"out-of-range candidate returns 0");
+		CHECK(forge_spheres_overlap_3d(1.0f, 2.0f, 3.0f, 2.0f, 2.0f, 3.0f, 3.0f) == 1,
+			"spheres within min_dist overlap");
+		CHECK(forge_spheres_overlap_3d(1.0f, 2.0f, 3.0f, 5.0f, 2.0f, 3.0f, 3.0f) == 0,
+			"spheres outside min_dist are clear");
+	}
+	else CASE("copy_stamp_mode")
+	{
+		CHECK(forge_copy_action_mode(-1, 0, 0, 0) == 1, "empty-handed copy uses aimed copy+grab");
+		CHECK(forge_copy_action_mode(42, 0, 0, 0) == 2, "holding object copy stamps without releasing");
+		CHECK(forge_copy_action_mode(0, 0, 0, 0) == 2, "slot 0 held counts as holding");
+		CHECK(forge_copy_action_mode(5, 1, 0, 0) == 0, "modal open disables copy/stamp");
+		CHECK(forge_copy_action_mode(5, 0, 1, 0) == 0, "holding rotate disables copy/stamp");
+		CHECK(forge_copy_action_mode(5, 0, 0, 1) == 0, "koth group placement disables copy/stamp");
+	}
+	else CASE("nudge_rotation_lock")
+	{
+		CHECK(forge_should_follow_camera_yaw(3, 1, 0) == 1, "FOLLOW CAM follows view when not nudging");
+		CHECK(forge_should_follow_camera_yaw(3, 0, 0) == 0, "WORLD LOCKED ignores view yaw");
+		CHECK(forge_should_follow_camera_yaw(3, 1, 1) == 0, "Nudge mode locks held yaw against camera look");
+		CHECK(forge_should_follow_camera_yaw(-1, 1, 0) == 0, "unheld ignores follow cam");
+
+		CHECK(forge_should_mouse_rotate_held(1, 3, 0) == 1, "normal held rotate allows mouse look rotation");
+		CHECK(forge_should_mouse_rotate_held(1, 3, 1) == 0, "Nudge mode prevents mouse look rotation even with rot held");
+		CHECK(forge_should_mouse_rotate_held(0, 3, 0) == 0, "unheld rot_holding=0 disables mouse rotation");
 	}
 	return 0;
 }

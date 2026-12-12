@@ -1,4 +1,4 @@
-# Forge (`v2.15.3`, network protocol `0x4636`)
+# Forge (`v2.15.4`, network protocol `0x4636`)
 
 Multiplayer > **Forge** opens an in-game 3D map editor on any Xbox (`v5`),
 Custom Edition (`v609`) or MCC (`v13`) multiplayer map. Players can build alone
@@ -22,12 +22,12 @@ All Forge bindings can be customized in **Settings > Control Setup** (`forge_con
 | Grab / Drop object | Left Mouse Button | `A` / `B` |
 | Delete object (Hold `0.5s` when Hold-to-Delete is enabled) | `Delete` / `Backspace` | `Y` |
 | Rotate held object | Hold `R` + Mouse | Hold Right Trigger + Right Stick |
-| Toggle Precision Nudge Mode (while holding object) | `N` | — (or via Object Properties) |
+| Toggle Precision Nudge Mode (while holding object; locks view rotation) | `N` | — (or via Object Properties) |
 | Nudge Position / Rotation (`Hold R`) while in Precision Nudge | Arrow keys + `Q`/`E` | D-Pad + LB/RB |
 | Cycle Precision Nudge Step / Axes (`World`/`Camera`) / Rot Step (`1°`/`5°`) | `H` or `Tab` / `V` / `B` | — |
 | Cycle rotation snap (`Off`, `15°`, `45°`, `90°`) | `G` | D-Pad Left / Right |
 | Snap held object to ground | `T` | Left Stick Click |
-| Clone aimed object | `C` | Right Stick Click |
+| Clone aimed object / Stamp-place copy while holding | `C` | D-Pad Right |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` | — |
 | Assign / toggle Weld Group (`1..16`) | `Ctrl+G` | Object Properties > Weld Group |
 | Monitor vertical flight (Ascend / Descend) | `Space` / `Ctrl` | Right Bumper / Left Bumper |
@@ -41,9 +41,12 @@ All Forge bindings can be customized in **Settings > Control Setup** (`forge_con
   for players, vehicles, projectiles and physics while remaining hoverable and
   grabbable by the Monitor beam (`_object_forge_phased_bit` /
   `_collision_test_forge_phased_objects_bit`).
-- **Held Facing & Grab Range**: Map Options (`F3`) configures whether held
-  objects stay `World Locked` or `Follow Cam` during rotation/movement, as well
-  as minimum/maximum grab distance bounds.
+- **Held Facing, Rapid Stamp & Grab Range**: Map Options (`F3`) configures
+  whether held objects stay `World Locked` or `Follow Cam` during
+  rotation/movement, as well as minimum/maximum grab distance bounds. Precision
+  Nudge (`N`) locks object orientation against camera view panning, and pressing
+  `C` while holding an object stamps a settled copy while keeping the held item
+  in hand (with automatic multi-ring overlap separation for `Normal` vehicles).
 
 ## Sidecar map files (`custom_maps/<name>.txt`)
 
