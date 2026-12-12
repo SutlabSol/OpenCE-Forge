@@ -184,30 +184,32 @@ int main(int argc, char **argv)
 		CHECK(s_dyn_tags.allocated_instances == NULL && s_dyn_tags.name_count == 0,
 			"map unload must free dynamic tag arrays and tracked names");
 	}
-	else CASE("vehicle_copy_offset")
+	else CASE("vehicle_copy_cooldown")
 	{
 		float min_small = forge_vehicle_min_separation(0.5f);
 		float min_hog = forge_vehicle_min_separation(1.8f);
 		float min_pelican = forge_vehicle_min_separation(8.0f);
-		int c;
 
 		CHECK(fabsf(min_small - 2.4f) < 1e-4f, "small radius clamps min separation to >= 2.4");
 		CHECK(fabsf(min_hog - (1.8f * 1.85f)) < 1e-4f, "warthog radius scales separation");
 		CHECK(fabsf(min_pelican - (4.0f * 1.85f)) < 1e-4f, "huge radius clamps at 4.0 * 1.85");
-		for (c = 0; c < 5; c++)
-		{
-			float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-			CHECK(forge_compute_vehicle_copy_candidate_offset(0.7f, 1.8f, c, &ox, &oy, &oz) == 1,
-				"valid candidate returns 1");
-			CHECK(!forge_spheres_overlap_3d(0.0f, 0.0f, 0.0f, ox, oy, oz, min_hog),
-				"candidate offset must clear source vehicle bounding sphere");
-		}
-		CHECK(forge_compute_vehicle_copy_candidate_offset(0.0f, 1.8f, 5, &min_small, &min_hog, &min_pelican) == 0,
-			"out-of-range candidate returns 0");
 		CHECK(forge_spheres_overlap_3d(1.0f, 2.0f, 3.0f, 2.0f, 2.0f, 3.0f, 3.0f) == 1,
 			"spheres within min_dist overlap");
 		CHECK(forge_spheres_overlap_3d(1.0f, 2.0f, 3.0f, 5.0f, 2.0f, 3.0f, 3.0f) == 0,
 			"spheres outside min_dist are clear");
+
+		CHECK(forge_vehicle_copy_cooldown_ready(0, 100u, 0u, 1000u) == 1,
+			"first vehicle copy always allowed even early in session");
+		CHECK(forge_vehicle_copy_cooldown_ready(1, 5000u, 5000u, 0u) == 1,
+			"zero cooldown disables gating");
+		CHECK(forge_vehicle_copy_cooldown_ready(1, 5999u, 5000u, 1000u) == 0,
+			"vehicle copy blocked before 1000ms elapses");
+		CHECK(forge_vehicle_copy_cooldown_ready(1, 6000u, 5000u, 1000u) == 1,
+			"vehicle copy allowed at exact 1000ms boundary");
+		CHECK(forge_vehicle_copy_cooldown_ready(1, 0x00000100u, 0xFFFFFE00u, 1000u) == 0,
+			"wraparound delta 768ms < 1000ms remains blocked");
+		CHECK(forge_vehicle_copy_cooldown_ready(1, 0x00000200u, 0xFFFFFE00u, 1000u) == 1,
+			"wraparound delta 1024ms >= 1000ms is allowed");
 	}
 	else CASE("copy_stamp_mode")
 	{
@@ -226,7 +228,8 @@ int main(int argc, char **argv)
 		CHECK(forge_should_follow_camera_yaw(-1, 1, 0) == 0, "unheld ignores follow cam");
 
 		CHECK(forge_should_mouse_rotate_held(1, 3, 0) == 1, "normal held rotate allows mouse look rotation");
-		CHECK(forge_should_mouse_rotate_held(1, 3, 1) == 0, "Nudge mode prevents mouse look rotation even with rot held");
+		CHECK(forge_should_mouse_rotate_held(1, 3, 1) == 1, "Left Alt hold restores smooth mouse/stick rotation during Nudge mode");
+		CHECK(forge_should_mouse_rotate_held(0, 3, 1) == 0, "unheld rot_holding=0 disables mouse rotation in Nudge mode");
 		CHECK(forge_should_mouse_rotate_held(0, 3, 0) == 0, "unheld rot_holding=0 disables mouse rotation");
 	}
 	return 0;

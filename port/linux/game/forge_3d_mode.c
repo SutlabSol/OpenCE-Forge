@@ -2247,65 +2247,17 @@ static int forge_spheres_overlap_3d(
 	return (dx * dx + dy * dy + dz * dz < min_dist * min_dist) ? 1 : 0;
 }
 
-static int forge_compute_vehicle_copy_candidate_offset(
-	float cam_yaw,
-	float bounding_radius,
-	int candidate_idx,
-	float *out_ox,
-	float *out_oy,
-	float *out_oz)
+#define FORGE_VEHICLE_COPY_COOLDOWN_MS 1000u
+
+static int forge_vehicle_copy_cooldown_ready(
+	int has_last,
+	uint32_t now_ms,
+	uint32_t last_ms,
+	uint32_t cooldown_ms)
 {
-	float r = bounding_radius;
-	float horiz_sep, vert_sep;
-	float hfwd_x, hfwd_y, right_x, right_y;
-
-	if (!out_ox || !out_oy || !out_oz)
-		return 0;
-
-	if (!(r > 0.1f))
-		r = 1.8f;
-	if (r < 1.2f)
-		r = 1.2f;
-	if (r > 4.0f)
-		r = 4.0f;
-
-	horiz_sep = r * 2.15f + 0.45f;
-	vert_sep = r * 1.90f + 0.55f;
-	hfwd_x = (float)cos((double)cam_yaw);
-	hfwd_y = (float)sin((double)cam_yaw);
-	right_x = hfwd_y;
-	right_y = -hfwd_x;
-
-	switch (candidate_idx)
-	{
-	case 0:
-		*out_ox = right_x * horiz_sep;
-		*out_oy = right_y * horiz_sep;
-		*out_oz = 0.25f;
+	if (!has_last || cooldown_ms == 0u)
 		return 1;
-	case 1:
-		*out_ox = -right_x * horiz_sep;
-		*out_oy = -right_y * horiz_sep;
-		*out_oz = 0.25f;
-		return 1;
-	case 2:
-		*out_ox = -hfwd_x * horiz_sep;
-		*out_oy = -hfwd_y * horiz_sep;
-		*out_oz = 0.25f;
-		return 1;
-	case 3:
-		*out_ox = hfwd_x * horiz_sep;
-		*out_oy = hfwd_y * horiz_sep;
-		*out_oz = 0.25f;
-		return 1;
-	case 4:
-		*out_ox = 0.0f;
-		*out_oy = 0.0f;
-		*out_oz = vert_sep;
-		return 1;
-	default:
-		return 0;
-	}
+	return ((uint32_t)(now_ms - last_ms) >= cooldown_ms) ? 1 : 0;
 }
 
 static int forge_copy_action_mode(int grabbed_live_idx, int active_modal, int rot_holding, int koth_placing)
@@ -2322,11 +2274,9 @@ static int forge_should_follow_camera_yaw(int grabbed_live_idx, int held_facing_
 
 static int forge_should_mouse_rotate_held(int rot_holding, int grabbed_live_idx, int nudge_mode_active)
 {
-	if (!rot_holding)
-		return 0;
-	if (grabbed_live_idx >= 0 && nudge_mode_active)
-		return 0;
-	return 1;
+	(void)grabbed_live_idx;
+	(void)nudge_mode_active;
+	return rot_holding ? 1 : 0;
 }
 
 static int forge_hold_to_delete_tick(
@@ -3083,35 +3033,6 @@ static long forge_create_configured_engine_object(
 	return obj_idx;
 }
 
-static int forge_vehicle_overlaps_other_vehicle(
-	float x, float y, float z,
-	float radius,
-	long ignore_obj_idx,
-	long ignore_obj_idx2)
-{
-	struct object_iterator viter;
-	struct object_datum const *vobj;
-	float min_d = forge_vehicle_min_separation(radius);
-
-	object_iterator_new(&viter, _object_mask_vehicle, 0);
-	while ((vobj = (struct object_datum const *)object_iterator_next(&viter)) != NULL)
-	{
-		if (viter.index == ignore_obj_idx || viter.index == ignore_obj_idx2)
-			continue;
-		if (TEST_FLAG(vobj->object.flags, _object_no_collisions_bit))
-			continue;
-		if (forge_spheres_overlap_3d(
-				vobj->object.position.x,
-				vobj->object.position.y,
-				vobj->object.position.z,
-				x, y, z, min_d))
-		{
-			return 1;
-		}
-	}
-	return 0;
-}
-
 static void forge_damp_nearby_vehicle_impulses(
 	float x, float y, float z,
 	float radius,
@@ -3149,86 +3070,6 @@ static void forge_damp_nearby_vehicle_impulses(
 			}
 		}
 	}
-}
-
-static int forge_find_clear_vehicle_copy_offset(
-	struct forge_live_instance const *src_inst,
-	long ignore_obj_idx,
-	long ignore_obj_idx2,
-	float *out_ox,
-	float *out_oy,
-	float *out_oz)
-{
-	static float const ring_scales[2] = { 1.0f, 1.75f };
-	float radius = 1.8f;
-	int ring, cand;
-
-	if (!src_inst || !out_ox || !out_oy || !out_oz)
-		return 0;
-
-	*out_ox = 0.0f;
-	*out_oy = 0.0f;
-	*out_oz = 0.0f;
-
-	if (src_inst->object_index != NONE)
-	{
-		struct object_datum const *src_obj = forge_valid_object_get(src_inst->object_index);
-		if (src_obj && src_obj->object.bounding_sphere_radius > 0.1f)
-			radius = src_obj->object.bounding_sphere_radius;
-	}
-
-	for (ring = 0; ring < 2; ring++)
-	{
-		float sc = ring_scales[ring];
-		for (cand = 0; cand < 5; cand++)
-		{
-			float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-			real_point3d cand_pt, ray_start;
-			real_vector3d ray_vec;
-			struct collision_result rcoll;
-
-			if (!forge_compute_vehicle_copy_candidate_offset(g_forge.cam_yaw, radius, cand, &ox, &oy, &oz))
-				continue;
-			ox *= sc;
-			oy *= sc;
-			if (cand == 4)
-				oz *= sc;
-
-			cand_pt.x = src_inst->x + ox;
-			cand_pt.y = src_inst->y + oy;
-			cand_pt.z = src_inst->z + oz;
-			if (scenario_leaf_index_from_point(&cand_pt) == NONE)
-				continue;
-
-			ray_start.x = src_inst->x;
-			ray_start.y = src_inst->y;
-			ray_start.z = src_inst->z + 0.5f;
-			ray_vec.i = ox;
-			ray_vec.j = oy;
-			ray_vec.k = oz;
-			memset(&rcoll, 0, sizeof(rcoll));
-			if (collision_test_vector(
-				FLAG(_collision_test_structure_bit) |
-				FLAG(_collision_test_front_facing_surfaces_bit) |
-				FLAG(_collision_test_back_facing_surfaces_bit),
-				&ray_start, &ray_vec, NONE, &rcoll))
-			{
-				continue;
-			}
-
-			if (!forge_vehicle_overlaps_other_vehicle(
-					cand_pt.x, cand_pt.y, cand_pt.z,
-					radius, ignore_obj_idx, ignore_obj_idx2))
-			{
-				*out_ox = ox;
-				*out_oy = oy;
-				*out_oz = oz;
-				return 1;
-			}
-		}
-	}
-
-	return 0;
 }
 
 int32_t forge_3d_spawn_object_at_slot(
@@ -5414,56 +5255,6 @@ static void forge_drop_or_place_held_item(void)
 	g_forge.grabbed_is_new_spawn = 0;
 	g_forge.nudge_mode_active = 0;
 
-	/* Prevent Normal-physics vehicles from dropping overlapping another solid vehicle and launching */
-	if (!g_forge.koth_group_placing && released->physics_mode == _forge_physics_normal)
-	{
-		int has_vehicle = (released->group_tag == 'vehi') ? 1 : 0;
-		int w;
-		if (!has_vehicle)
-		{
-			for (w = 0; w < s_weld_follower_count; w++)
-			{
-				int32_t fli = s_weld_followers[w].live_idx;
-				if (fli >= 0 && fli < g_forge.live_instance_count &&
-					g_forge.live_instances[fli].active &&
-					g_forge.live_instances[fli].group_tag == 'vehi')
-				{
-					has_vehicle = 1;
-					break;
-				}
-			}
-		}
-		if (has_vehicle)
-		{
-			float radius = 1.8f;
-			struct object_datum const *robj = (released->object_index != NONE) ? forge_valid_object_get(released->object_index) : NULL;
-			if (robj && robj->object.bounding_sphere_radius > 0.1f)
-				radius = robj->object.bounding_sphere_radius;
-			if (forge_vehicle_overlaps_other_vehicle(
-					released->x, released->y, released->z,
-					radius, released->object_index, NONE))
-			{
-				float sep_ox = 0.0f, sep_oy = 0.0f, sep_oz = 0.0f;
-				if (forge_find_clear_vehicle_copy_offset(released, released->object_index, NONE, &sep_ox, &sep_oy, &sep_oz))
-				{
-					released->x += sep_ox;
-					released->y += sep_oy;
-					released->z += sep_oz;
-					for (w = 0; w < s_weld_follower_count; w++)
-					{
-						int32_t fli = s_weld_followers[w].live_idx;
-						if (fli >= 0 && fli < g_forge.live_instance_count && g_forge.live_instances[fli].active)
-						{
-							g_forge.live_instances[fli].x += sep_ox;
-							g_forge.live_instances[fli].y += sep_oy;
-							g_forge.live_instances[fli].z += sep_oz;
-						}
-					}
-				}
-			}
-		}
-	}
-
 	/* Apply release transform (is_held = 0) so vehicles wake up physics and become drivable immediately on Host & Clients! */
 	forge_3d_move_instance_ext(
 		released_live_idx,
@@ -7073,6 +6864,8 @@ static int s_init_wait_ticks = 0;
 static struct scenario *s_last_scen = NULL;
 static long s_player_last_unit_index[128];
 static int s_player_last_unit_init = 0;
+static int s_has_last_vehicle_copy_ms = 0;
+static uint32_t s_last_vehicle_copy_ms = 0;
 
 void forge_3d_reset_session_tracking(void)
 {
@@ -7083,6 +6876,8 @@ void forge_3d_reset_session_tracking(void)
 	s_last_tick_scen = NULL;
 	s_has_valid_spartan_pos = 0;
 	s_weld_follower_count = 0;
+	s_has_last_vehicle_copy_ms = 0;
+	s_last_vehicle_copy_ms = 0;
 	for (k = 0; k < 128; k++)
 		s_player_last_unit_index[k] = NONE;
 	s_player_last_unit_init = 1;
@@ -8876,14 +8671,6 @@ void forge_3d_update(float dt)
 			if (forge_should_follow_camera_yaw(g_forge.grabbed_live_index, g_forge.held_facing_mode, g_forge.nudge_mode_active))
 				g_forge.grab_yaw += dyaw;
 
-			/* In Nudge Mode while holding Rotate bind, allow C / RThumb reset without mouse spin */
-			if (rot_holding && g_forge.grabbed_live_index >= 0 && g_forge.nudge_mode_active &&
-				((GetAsyncKeyState('C') & 0x8000) || forge_gp_button_down(FORGE_GP_RTHUMB)))
-			{
-				g_forge.grab_pitch = 0.0f;
-				g_forge.grab_roll = 0.0f;
-			}
-
 			/* Optional keyboard fine rotation when modal is closed (disabled during Precision Nudge so Arrows drive nudge axes) */
 			if (g_forge.active_modal == _forge_modal_none &&
 				!(g_forge.grabbed_live_index >= 0 && g_forge.nudge_mode_active))
@@ -9512,7 +9299,8 @@ void forge_3d_update(float dt)
 				int held_fcount = 0;
 				uint8_t new_gid = 0;
 				int copy_has_vehicle = (src_inst.group_tag == 'vehi') ? 1 : 0;
-				float stamp_ox = 0.0f, stamp_oy = 0.0f, stamp_oz = 0.0f;
+				uint32_t copy_now_ms = 0;
+				int copy_blocked = 0;
 				int32_t spawned_idx;
 				int w;
 
@@ -9536,117 +9324,125 @@ void forge_3d_update(float dt)
 					}
 				}
 
-				if (copy_has_vehicle && src_inst.physics_mode == _forge_physics_normal)
+				if (copy_has_vehicle)
 				{
-					float radius = 1.8f;
-					struct object_datum const *sobj = (src_inst.object_index != NONE) ? forge_valid_object_get(src_inst.object_index) : NULL;
-					if (sobj && sobj->object.bounding_sphere_radius > 0.1f)
-						radius = sobj->object.bounding_sphere_radius;
-					if (forge_vehicle_overlaps_other_vehicle(
-							src_inst.x, src_inst.y, src_inst.z,
-							radius, src_inst.object_index, NONE))
+					copy_now_ms = (uint32_t)system_milliseconds();
+					if (!forge_vehicle_copy_cooldown_ready(
+							s_has_last_vehicle_copy_ms,
+							copy_now_ms,
+							s_last_vehicle_copy_ms,
+							FORGE_VEHICLE_COPY_COOLDOWN_MS))
 					{
-						forge_find_clear_vehicle_copy_offset(&src_inst, src_inst.object_index, NONE, &stamp_ox, &stamp_oy, &stamp_oz);
+						forge_set_status("Vehicle copy cooldown (1.0s)");
+						copy_blocked = 1;
 					}
 				}
 
-				spawned_idx = forge_3d_spawn_object_at(
-					src_inst.group_tag,
-					src_inst.tag_path,
-					src_inst.source_cache_id,
-					src_inst.x + stamp_ox,
-					src_inst.y + stamp_oy,
-					src_inst.z + stamp_oz,
-					src_inst.yaw,
-					src_inst.pitch,
-					src_inst.roll,
-					src_inst.team_designator,
-					1);
-				if (spawned_idx >= 0 && spawned_idx < g_forge.live_instance_count)
+				if (!copy_blocked)
 				{
-					struct forge_live_instance *new_inst = &g_forge.live_instances[spawned_idx];
-					uint32_t tx_id = forge_undo_begin_tx();
-					forge_copy_extended_props_between_instances(new_inst, &src_inst);
-					new_inst->group_id = (held_fcount > 0 && new_gid >= 1) ? new_gid : 0;
-					forge_3d_move_instance_ext(
-						spawned_idx,
-						new_inst->x, new_inst->y, new_inst->z,
-						new_inst->yaw, new_inst->pitch, new_inst->roll,
-						0,
-						0);
-					if (new_inst->physics_mode == _forge_physics_normal && new_inst->object_index != NONE)
-					{
-						if (new_inst->group_tag == 'weap' || new_inst->group_tag == 'eqip')
-						{
-							struct object_datum *uobj;
-							forge_item_unbury(new_inst->object_index);
-							uobj = forge_valid_object_get(new_inst->object_index);
-							if (uobj)
-								new_inst->z = uobj->object.position.z;
-						}
-						else if (new_inst->group_tag == 'vehi')
-						{
-							float radius = 1.8f;
-							struct object_datum const *nobj = forge_valid_object_get(new_inst->object_index);
-							if (nobj && nobj->object.bounding_sphere_radius > 0.1f)
-								radius = nobj->object.bounding_sphere_radius;
-							forge_damp_nearby_vehicle_impulses(new_inst->x, new_inst->y, new_inst->z, radius, new_inst->object_index);
-						}
-					}
-					forge_sync_instance_extended_props_to_edit_state(spawned_idx);
-					forge_network_send_transform_ext(
-						spawned_idx,
-						new_inst->object_index,
-						new_inst->x, new_inst->y, new_inst->z,
-						new_inst->yaw, new_inst->pitch, new_inst->roll,
-						0,
+					spawned_idx = forge_3d_spawn_object_at(
+						src_inst.group_tag,
+						src_inst.tag_path,
+						src_inst.source_cache_id,
+						src_inst.x,
+						src_inst.y,
+						src_inst.z,
+						src_inst.yaw,
+						src_inst.pitch,
+						src_inst.roll,
+						src_inst.team_designator,
 						1);
-					if (forge_is_multiplayer_session())
-						forge_network_send_object_props(spawned_idx);
-					forge_undo_push_record(tx_id, _undo_op_spawn, spawned_idx, NULL, new_inst);
-
-					if (held_fcount > 0 && new_gid >= 1)
+					if (spawned_idx >= 0 && spawned_idx < g_forge.live_instance_count)
 					{
-						int fi;
-						for (fi = 0; fi < held_fcount; fi++)
+						struct forge_live_instance *new_inst = &g_forge.live_instances[spawned_idx];
+						uint32_t tx_id = forge_undo_begin_tx();
+						if (copy_has_vehicle)
 						{
-							struct forge_live_instance fsrc = g_forge.live_instances[held_followers[fi]];
-							int32_t fspawn = forge_3d_spawn_object_at(
-								fsrc.group_tag,
-								fsrc.tag_path,
-								fsrc.source_cache_id,
-								fsrc.x + stamp_ox, fsrc.y + stamp_oy, fsrc.z + stamp_oz,
-								fsrc.yaw, fsrc.pitch, fsrc.roll,
-								fsrc.team_designator,
-								1);
-							if (fspawn >= 0 && fspawn < g_forge.live_instance_count)
+							s_has_last_vehicle_copy_ms = 1;
+							s_last_vehicle_copy_ms = copy_now_ms;
+						}
+						forge_copy_extended_props_between_instances(new_inst, &src_inst);
+						new_inst->group_id = (held_fcount > 0 && new_gid >= 1) ? new_gid : 0;
+						forge_3d_move_instance_ext(
+							spawned_idx,
+							new_inst->x, new_inst->y, new_inst->z,
+							new_inst->yaw, new_inst->pitch, new_inst->roll,
+							0,
+							0);
+						if (new_inst->physics_mode == _forge_physics_normal && new_inst->object_index != NONE)
+						{
+							if (new_inst->group_tag == 'weap' || new_inst->group_tag == 'eqip')
 							{
-								struct forge_live_instance *fn = &g_forge.live_instances[fspawn];
-								forge_copy_extended_props_between_instances(fn, &fsrc);
-								fn->group_id = new_gid;
-								forge_3d_move_instance_ext(
-									fspawn,
-									fn->x, fn->y, fn->z,
-									fn->yaw, fn->pitch, fn->roll,
-									0,
-									0);
-								forge_sync_instance_extended_props_to_edit_state(fspawn);
-								forge_network_send_transform_ext(
-									fspawn, fn->object_index,
-									fn->x, fn->y, fn->z,
-									fn->yaw, fn->pitch, fn->roll,
-									0, 1);
-								if (forge_is_multiplayer_session())
-									forge_network_send_object_props(fspawn);
-								forge_undo_push_record(tx_id, _undo_op_spawn, fspawn, NULL, fn);
+								struct object_datum *uobj;
+								forge_item_unbury(new_inst->object_index);
+								uobj = forge_valid_object_get(new_inst->object_index);
+								if (uobj)
+									new_inst->z = uobj->object.position.z;
+							}
+							else if (new_inst->group_tag == 'vehi')
+							{
+								float radius = 1.8f;
+								struct object_datum const *nobj = forge_valid_object_get(new_inst->object_index);
+								if (nobj && nobj->object.bounding_sphere_radius > 0.1f)
+									radius = nobj->object.bounding_sphere_radius;
+								forge_damp_nearby_vehicle_impulses(new_inst->x, new_inst->y, new_inst->z, radius, new_inst->object_index);
 							}
 						}
+						forge_sync_instance_extended_props_to_edit_state(spawned_idx);
+						forge_network_send_transform_ext(
+							spawned_idx,
+							new_inst->object_index,
+							new_inst->x, new_inst->y, new_inst->z,
+							new_inst->yaw, new_inst->pitch, new_inst->roll,
+							0,
+							1);
+						if (forge_is_multiplayer_session())
+							forge_network_send_object_props(spawned_idx);
+						forge_undo_push_record(tx_id, _undo_op_spawn, spawned_idx, NULL, new_inst);
+
+						if (held_fcount > 0 && new_gid >= 1)
+						{
+							int fi;
+							for (fi = 0; fi < held_fcount; fi++)
+							{
+								struct forge_live_instance fsrc = g_forge.live_instances[held_followers[fi]];
+								int32_t fspawn = forge_3d_spawn_object_at(
+									fsrc.group_tag,
+									fsrc.tag_path,
+									fsrc.source_cache_id,
+									fsrc.x, fsrc.y, fsrc.z,
+									fsrc.yaw, fsrc.pitch, fsrc.roll,
+									fsrc.team_designator,
+									1);
+								if (fspawn >= 0 && fspawn < g_forge.live_instance_count)
+								{
+									struct forge_live_instance *fn = &g_forge.live_instances[fspawn];
+									forge_copy_extended_props_between_instances(fn, &fsrc);
+									fn->group_id = new_gid;
+									forge_3d_move_instance_ext(
+										fspawn,
+										fn->x, fn->y, fn->z,
+										fn->yaw, fn->pitch, fn->roll,
+										0,
+										0);
+									forge_sync_instance_extended_props_to_edit_state(fspawn);
+									forge_network_send_transform_ext(
+										fspawn, fn->object_index,
+										fn->x, fn->y, fn->z,
+										fn->yaw, fn->pitch, fn->roll,
+										0, 1);
+									if (forge_is_multiplayer_session())
+										forge_network_send_object_props(fspawn);
+									forge_undo_push_record(tx_id, _undo_op_spawn, fspawn, NULL, fn);
+								}
+							}
+						}
+						forge_server_mark_dirty();
+						if (held_fcount > 0)
+							forge_set_status("Placed copy of Group (%d items, still holding)", held_fcount + 1);
+						else
+							forge_set_status("Placed copy of '%s' (still holding)", new_inst->tag_path);
 					}
-					forge_server_mark_dirty();
-					if (held_fcount > 0)
-						forge_set_status("Placed copy of Group (%d items, still holding)", held_fcount + 1);
-					else
-						forge_set_status("Placed copy of '%s' (still holding)", new_inst->tag_path);
 				}
 			}
 			else if (forge_copy_action_mode(
@@ -9666,8 +9462,8 @@ void forge_3d_update(float dt)
 					int src_fcount = 0;
 					uint8_t new_gid = 0;
 					int copy_has_vehicle = (src_inst.group_tag == 'vehi') ? 1 : 0;
-					float copy_ox = 0.0f, copy_oy = 0.0f, copy_oz = 0.0f;
-					float copy_x, copy_y, copy_z;
+					uint32_t copy_now_ms = 0;
+					int copy_blocked = 0;
 					float dx, dy, dz, raw_dist, dist;
 					int32_t spawned_idx;
 
@@ -9696,120 +9492,126 @@ void forge_3d_update(float dt)
 					}
 
 					if (copy_has_vehicle)
-						forge_find_clear_vehicle_copy_offset(&src_inst, NONE, NONE, &copy_ox, &copy_oy, &copy_oz);
-
-					copy_x = src_inst.x + copy_ox;
-					copy_y = src_inst.y + copy_oy;
-					copy_z = src_inst.z + copy_oz;
-
-					dx = copy_x - g_forge.cam_x;
-					dy = copy_y - g_forge.cam_y;
-					dz = copy_z - g_forge.cam_z;
-					raw_dist = (float)sqrt((double)(dx * dx + dy * dy + dz * dz));
-					dist = forge_clamp_grab_distance(
-						raw_dist,
-						g_forge.grab_min_distance,
-						g_forge.grab_max_distance);
-
-					spawned_idx = forge_3d_spawn_object_at(
-						src_inst.group_tag,
-						src_inst.tag_path,
-						src_inst.source_cache_id,
-						copy_x,
-						copy_y,
-						copy_z,
-						src_inst.yaw,
-						src_inst.pitch,
-						src_inst.roll,
-						src_inst.team_designator,
-						1);
-					if (spawned_idx >= 0 && spawned_idx < g_forge.live_instance_count)
 					{
-						struct forge_live_instance *new_inst = &g_forge.live_instances[spawned_idx];
-						forge_copy_extended_props_between_instances(new_inst, &src_inst);
-						new_inst->group_id = (src_fcount > 0) ? new_gid : 0;
-						forge_3d_move_instance_ext(
-							spawned_idx,
-							new_inst->x, new_inst->y, new_inst->z,
-							new_inst->yaw, new_inst->pitch, new_inst->roll,
-							1,
-							0);
-						forge_sync_instance_extended_props_to_edit_state(spawned_idx);
-						if (forge_is_multiplayer_session())
-							forge_network_send_object_props(spawned_idx);
-
-						if (src_fcount > 0 && new_gid >= 1)
+						copy_now_ms = (uint32_t)system_milliseconds();
+						if (!forge_vehicle_copy_cooldown_ready(
+								s_has_last_vehicle_copy_ms,
+								copy_now_ms,
+								s_last_vehicle_copy_ms,
+								FORGE_VEHICLE_COPY_COOLDOWN_MS))
 						{
-							int fi;
-							for (fi = 0; fi < src_fcount; fi++)
+							forge_set_status("Vehicle copy cooldown (1.0s)");
+							copy_blocked = 1;
+						}
+					}
+
+					if (!copy_blocked)
+					{
+						dx = src_inst.x - g_forge.cam_x;
+						dy = src_inst.y - g_forge.cam_y;
+						dz = src_inst.z - g_forge.cam_z;
+						raw_dist = (float)sqrt((double)(dx * dx + dy * dy + dz * dz));
+						dist = forge_clamp_grab_distance(
+							raw_dist,
+							g_forge.grab_min_distance,
+							g_forge.grab_max_distance);
+
+						spawned_idx = forge_3d_spawn_object_at(
+							src_inst.group_tag,
+							src_inst.tag_path,
+							src_inst.source_cache_id,
+							src_inst.x,
+							src_inst.y,
+							src_inst.z,
+							src_inst.yaw,
+							src_inst.pitch,
+							src_inst.roll,
+							src_inst.team_designator,
+							1);
+						if (spawned_idx >= 0 && spawned_idx < g_forge.live_instance_count)
+						{
+							struct forge_live_instance *new_inst = &g_forge.live_instances[spawned_idx];
+							if (copy_has_vehicle)
 							{
-								struct forge_live_instance fsrc = g_forge.live_instances[src_followers[fi]];
-								int32_t fspawn;
-								forge_sync_live_instance_from_engine_object(&fsrc);
-								fspawn = forge_3d_spawn_object_at(
-									fsrc.group_tag,
-									fsrc.tag_path,
-									fsrc.source_cache_id,
-									fsrc.x + copy_ox, fsrc.y + copy_oy, fsrc.z + copy_oz,
-									fsrc.yaw, fsrc.pitch, fsrc.roll,
-									fsrc.team_designator,
-									1);
-								if (fspawn >= 0 && fspawn < g_forge.live_instance_count)
+								s_has_last_vehicle_copy_ms = 1;
+								s_last_vehicle_copy_ms = copy_now_ms;
+							}
+							forge_copy_extended_props_between_instances(new_inst, &src_inst);
+							new_inst->group_id = (src_fcount > 0) ? new_gid : 0;
+							forge_3d_move_instance_ext(
+								spawned_idx,
+								new_inst->x, new_inst->y, new_inst->z,
+								new_inst->yaw, new_inst->pitch, new_inst->roll,
+								1,
+								0);
+							if (new_inst->group_tag == 'vehi' && new_inst->object_index != NONE)
+							{
+								float radius = 1.8f;
+								struct object_datum const *nobj = forge_valid_object_get(new_inst->object_index);
+								if (nobj && nobj->object.bounding_sphere_radius > 0.1f)
+									radius = nobj->object.bounding_sphere_radius;
+								forge_damp_nearby_vehicle_impulses(new_inst->x, new_inst->y, new_inst->z, radius, new_inst->object_index);
+							}
+							forge_sync_instance_extended_props_to_edit_state(spawned_idx);
+							if (forge_is_multiplayer_session())
+								forge_network_send_object_props(spawned_idx);
+
+							if (src_fcount > 0 && new_gid >= 1)
+							{
+								int fi;
+								for (fi = 0; fi < src_fcount; fi++)
 								{
-									struct forge_live_instance *fn = &g_forge.live_instances[fspawn];
-									forge_copy_extended_props_between_instances(fn, &fsrc);
-									fn->group_id = new_gid;
-									forge_3d_move_instance_ext(
-										fspawn,
-										fn->x, fn->y, fn->z,
-										fn->yaw, fn->pitch, fn->roll,
-										1,
-										0);
-									forge_sync_instance_extended_props_to_edit_state(fspawn);
-									if (forge_is_multiplayer_session())
-										forge_network_send_object_props(fspawn);
+									struct forge_live_instance fsrc = g_forge.live_instances[src_followers[fi]];
+									int32_t fspawn;
+									forge_sync_live_instance_from_engine_object(&fsrc);
+									fspawn = forge_3d_spawn_object_at(
+										fsrc.group_tag,
+										fsrc.tag_path,
+										fsrc.source_cache_id,
+										fsrc.x, fsrc.y, fsrc.z,
+										fsrc.yaw, fsrc.pitch, fsrc.roll,
+										fsrc.team_designator,
+										1);
+									if (fspawn >= 0 && fspawn < g_forge.live_instance_count)
+									{
+										struct forge_live_instance *fn = &g_forge.live_instances[fspawn];
+										forge_copy_extended_props_between_instances(fn, &fsrc);
+										fn->group_id = new_gid;
+										forge_3d_move_instance_ext(
+											fspawn,
+											fn->x, fn->y, fn->z,
+											fn->yaw, fn->pitch, fn->roll,
+											1,
+											0);
+										forge_sync_instance_extended_props_to_edit_state(fspawn);
+										if (forge_is_multiplayer_session())
+											forge_network_send_object_props(fspawn);
+									}
 								}
+								g_forge.active_weld_group = new_gid;
 							}
-							g_forge.active_weld_group = new_gid;
-						}
-						forge_server_mark_dirty();
+							forge_server_mark_dirty();
 
-						if (copy_has_vehicle && (copy_ox != 0.0f || copy_oy != 0.0f || copy_oz != 0.0f))
-						{
-							float horiz = (float)sqrt((double)(dx * dx + dy * dy));
-							if (raw_dist >= 0.5f && horiz > 0.05f)
+							g_forge.koth_group_placing = 0;
+							g_forge.nudge_mode_active = 0;
+							g_forge.grabbed_live_index = spawned_idx;
+							g_forge.grabbed_object_index = new_inst->object_index;
+							g_forge.grabbed_is_new_spawn = 1;
+							g_forge.grab_distance = dist;
+							g_forge.grab_yaw = new_inst->yaw;
+							g_forge.grab_pitch = new_inst->pitch;
+							g_forge.grab_roll = new_inst->roll;
+							forge_weld_capture_followers(spawned_idx);
+							just_copied_this_frame = 1;
+							if (s_weld_follower_count > 0)
 							{
-								dist = forge_clamp_grab_distance(
-									raw_dist,
-									g_forge.grab_min_distance,
-									g_forge.grab_max_distance);
-								g_forge.cam_yaw = (float)atan2((double)dy, (double)dx);
-								g_forge.cam_pitch = (float)atan2((double)dz, (double)horiz);
-								if (g_forge.cam_pitch > 1.48f) g_forge.cam_pitch = 1.48f;
-								if (g_forge.cam_pitch < -1.48f) g_forge.cam_pitch = -1.48f;
-								euler_to_forward_up(g_forge.cam_yaw, g_forge.cam_pitch, g_forge.cam_roll, &fwd, &up);
+								forge_set_status("Copied Group -> Group %d (%d items)",
+									(int)new_gid, s_weld_follower_count + 1);
 							}
-						}
-
-						g_forge.koth_group_placing = 0;
-						g_forge.nudge_mode_active = 0;
-						g_forge.grabbed_live_index = spawned_idx;
-						g_forge.grabbed_object_index = new_inst->object_index;
-						g_forge.grabbed_is_new_spawn = 1;
-						g_forge.grab_distance = dist;
-						g_forge.grab_yaw = new_inst->yaw;
-						g_forge.grab_pitch = new_inst->pitch;
-						g_forge.grab_roll = new_inst->roll;
-						forge_weld_capture_followers(spawned_idx);
-						just_copied_this_frame = 1;
-						if (s_weld_follower_count > 0)
-						{
-							forge_set_status("Copied Group -> Group %d (%d items)",
-								(int)new_gid, s_weld_follower_count + 1);
-						}
-						else
-						{
-							forge_set_status("Copied '%s'", new_inst->tag_path);
+							else
+							{
+								forge_set_status("Copied '%s'", new_inst->tag_path);
+							}
 						}
 					}
 				}
