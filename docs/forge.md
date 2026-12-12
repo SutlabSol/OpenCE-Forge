@@ -1,4 +1,4 @@
-# Forge (`v2.15.4`, network protocol `0x4636`)
+# Forge (`v2.15.5`, network protocol `0x4636`)
 
 Multiplayer > **Forge** opens an in-game 3D map editor on any Xbox (`v5`),
 Custom Edition (`v609`) or MCC (`v13`) multiplayer map. Players can build alone
@@ -46,7 +46,7 @@ All Forge bindings can be customized in **Settings > Control Setup** (`forge_con
   rotation/movement, as well as minimum/maximum grab distance bounds. Precision
   Nudge (`N`) locks object orientation against camera view panning, and pressing
   `C` while holding an object stamps a settled copy while keeping the held item
-  in hand (with automatic multi-ring overlap separation for `Normal` vehicles).
+  in hand (copying/dropping vehicles spawns in place without forced camera turns and enforces a 1.0s cooldown between vehicle copies).
 
 ## Sidecar map files (`custom_maps/<name>.txt`)
 
