@@ -2147,7 +2147,9 @@ static void shadow_rows_show(struct widget_instance *list)
 	{
 		if (strncmp(row->name, "op_", 3)) continue;
 		if (sun && row == sun->parent) sun_index = index;
-		if (!strcmp(row->name, "op_environment_distant_sun") || !strcmp(row->name, "op_sun_colour_tint") ||
+		if (!strcmp(row->name, "op_soft_shadow_filter"))
+			row->visible = mode_choice && !strcmp(mode_choice, "soft");
+		else if (!strcmp(row->name, "op_environment_distant_sun") || !strcmp(row->name, "op_sun_colour_tint") ||
 			!strcmp(row->name, "op_sun_shadow_detail_range"))
 			row->visible = show_sun_options;
 		else if (row != mode->parent && strcmp(row->name, "op_shadow_resolution"))
@@ -2155,12 +2157,12 @@ static void shadow_rows_show(struct widget_instance *list)
 		if (row->visible)
 		{
 			row->vertical_offset = top;
-			top += 30;
+			top += 29;
 		}
 	}
 	if (list->focused_child && !list->focused_child->visible)
 	{
-		if (modern && sun_index != NONE)
+		if (modern && sun_index != NONE && strcmp(list->focused_child->name, "op_soft_shadow_filter"))
 			focus_row(list, sun_index);
 		else
 			focus_row(list, 0);
@@ -3868,6 +3870,8 @@ boolean playlist_profile_get_options(long index, struct game_variant_options *op
 boolean input_get_key(struct key_stroke *key);
 boolean game_engine_running(void);
 void game_engine_end_game(void);
+void game_engine_override_map_name(char const *map_name);
+void game_engine_override_game_variant(struct game_variant const *variant);
 /* the platform layer's */
 int p2p_join_invite(char const *text);
 int p2p_join_listing(struct p2p_listing const *listing);
@@ -9097,6 +9101,7 @@ static struct gametype_option const gametype_options[] =
 		{ "256", "512", "1024", "2048", "4096", "8192", "16384", "20480", "51200", "102400", "256000" } },
 	/* the vehicle options' VEHICLE RIDING, the gametype's (vehicle_riding.c) */
 	{ "vehicle_riding_spinner", _option_flag, 0, FLAG(_game_variant_vehicle_riding_bit), 2, { 1, 0 } },
+	{ "enemy_vehicle_entry_spinner", _option_flag, 0, FLAG(_game_variant_enemy_vehicle_entry_bit), 2, { 1, 0 } },
 	/* vehicle options (the side's set and counts: vehicles_update) */
 	{ "vehicles_respawn_spinner", _option_short, OPTIONS_FIELD(vehicle_respawn_time), 0, 7,
 		{ 0, 30, 60, 90, 120, 180, 300 } },

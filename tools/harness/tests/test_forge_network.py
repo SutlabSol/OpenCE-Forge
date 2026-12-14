@@ -13,6 +13,9 @@ def generated(fault=None):
     fe_h = read("port/linux/game/forge_engine.h")
     fn_c = read("port/linux/game/forge_network.c")
     oh = read("source/objects/objects.h")
+    fno_h = read("port/linux/game/forge_net_override.h")
+    hpl_h = read("port/linux/include/halo_port_limits.h").replace('#include "halo_port_capacity.h"', '')
+    fno_body = fno_h.replace('#include "halo_port_limits.h"', '').replace('extern long forge_get_network_version(void);', '')
     defs = "\n".join([
         enum_with(nd_h, "_distributed_message_forge_up"),
         enum_with(nd_h, "DISTRIBUTED_FORGE_PAYLOAD_SIZE"),
@@ -23,6 +26,11 @@ def generated(fault=None):
         structure(nd_h, "distributed_forge_message"),
         structure(fe_h, "forge_live_instance"),
         structure(fn_c, "forge_machine_rate_bucket"),
+        "static long s_test_forge_net_ver = 45;",
+        "long forge_get_network_version(void) { return s_test_forge_net_ver; }",
+        hpl_h,
+        fno_body,
+        "#undef game_modes_kind",
         "#ifndef SET_FLAG",
         "#define SET_FLAG(flags, bit, val) ((val) ? ((flags) |= (1UL << (bit))) : ((flags) &= ~(1UL << (bit))))",
         "#endif",
@@ -41,13 +49,16 @@ def generated(fault=None):
         function(fn_c, "forge_net_rate_limit_allow"),
     ])
     if fault:
-        code = mutated(code, *fault)
+        if fault[0] in defs:
+            defs = mutated(defs, *fault)
+        else:
+            code = mutated(code, *fault)
     return (("defs.inc", defs), ("under_test.inc", code))
 
 
 @pytest.mark.parametrize("case", [
     "wire", "coords", "props", "hash",
-    "phased_sync", "edit_permissions", "rate_limits",
+    "phased_sync", "edit_permissions", "rate_limits", "v45_join_isolation",
 ])
 def test_case(case):
     status, output = run(build("forge_network", generated()), case)
@@ -65,6 +76,8 @@ def test_case(case):
       'if (edit_permission == FORGE_PERM_HOST_ONLY)\n\t\treturn 1;\n\treturn 1;'), 'edit_permissions'),
     (('if (b->has_save_req && (uint32_t)(now_ms - b->last_save_req_ms) < 30000u)',
       'if (b->has_save_req && (uint32_t)(now_ms - b->last_save_req_ms) < 10u)'), 'rate_limits'),
+    (('(((value) & ~HALO_PORT_JOIN_ENEMY_ENTRY) == FORGE_NETWORK_VERSION)',
+      '(0)'), 'v45_join_isolation'),
 ])
 def test_negative_control(fault, case):
     status, output = run(build("forge_network", generated(fault)), case)
