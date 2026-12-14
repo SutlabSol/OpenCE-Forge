@@ -524,11 +524,12 @@ the setting for one start of the game. It has priority over the file.
 | `display.hud_button_style_switch` | `switch_classic` | `HALO_HUD_BUTTON_STYLE_SWITCH` | Switch preference while automatic detection is on: `switch_classic`, `switch_gems`, `switch_modern`. Preferences are per family; each split-screen viewport resolves its own assigned controller. See the [controller walkthrough](../../docs/reading/controller_buttons.md). |
 | `display.high_res_text` | `true` | `HALO_HIGH_RES_TEXT` | `true`: the menus' and HUD's text is drawn with the fonts in `port/assets/fonts` (Overpass, in place of the maps' Interstate) at the resolution the game draws at, laid out as before; the menus' titles are drawn from the high-res pictures in `port/assets/titles`, and the controller button icons from those in `port/assets/buttons`. `false`: the maps' bitmap fonts, titles and button icons. |
 | `display.widescreen_loading` | `true` | `HALO_WIDESCREEN_LOADING` | Widen the original loading screen, keeping its stock mask, sweep, blur and glow trails. Off keeps the central 4:3 framing. PC Settings > Video > Graphics, including from the PC-style pause menu. See [loading presentation](../../docs/loading_presentation.md). |
-| `display.shadow_resolution` | `128` | `HALO_SHADOW_RESOLUTION` | Modern shadow map size in pixels per side. Choose 128, 256, 512, 1024, 2048 or 4096. Larger saved values render at 4096. Classic sizes each object up to 1024. |
+| `display.shadow_resolution` | `128` | `HALO_SHADOW_RESOLUTION` | Modern shadow map size in pixels per side. The menu offers 128, 256, 512, 1024 and 2048. A saved value of 4096 or higher still renders at 4096 and appears as 2048 in the menu. Classic sizes each object up to 1024. |
 | `display.shadow_map_reuse` | `false` | `HALO_SHADOW_MAP_REUSE` | `true`: a shadow smaller than 160 pixels on the screen (in the game's 480 lines) has its map drawn every other frame, the objects taking turns; the frame between projects the map kept from the frame before where the object is now. A map is drawn again when its size, the light's direction or the object's size changes. The kept maps are in at most 64 MB of the GPU's memory: as many objects' as fit at `display.shadow_resolution` (128 up to 256; at 512, 113 on desktop OpenGL and 48 on OpenGL ES; at 1024, 40 and 12), the others' drawn each frame. Less GPU time with many shadows in view. `false`: each shadow's map is drawn each frame, as on the Xbox. |
 | `display.shader_prepare` | `false` | `HALO_SHADER_PREPARE` | Windows and Linux: prepare observed shader pairs and bounded opaque/transparent material variants during loading. Records GLSL recipes in `shader_cache/`, including when the driver binary cache is unavailable. Effects outside the pass still prepare on first use. |
 | `display.texture_prepare_mb` | `0` | `HALO_TEXTURE_PREPARE_MB` | Windows and Linux, Xbox/CE maps: load non-paletted textures through the existing cache before gameplay. Conservative budget in MiB, at most 128; zero disables. Does not change texture quality. |
 | `display.modern_shadows` | `"off"` | `HALO_MODERN_SHADOWS` | Classic, Hard or Soft. Hard and Soft shadow up to eight local lights per view. Changes take effect on map load. See the [renderer guide](../../docs/reading/modern_dynamic_shadows.md). |
+| `display.soft_shadow_filter` | `"pcss"` | `HALO_SOFT_SHADOW_FILTER` | Choose Soft Shadow Filter under Graphics > Shadows when Modern Soft is selected. Shadows stay sharp at contact and soften with distance from the caster. `"pcss"` samples a wider area. `"fast"` uses fewer samples and limits the blur. Applies on the next map load. |
 | `display.environment_sun` | `false` | `HALO_ENVIRONMENT_SUN` | Shadow nearby geometry and objects using the active sky direction. |
 | `display.sun_colour_tint` | `true` | `HALO_SUN_COLOUR_TINT` | Add sky-coloured sunlight with Modern Sun Shadows. Off preserves exposed lightmaps and casts neutral shadows using the same sky direction and authored power. |
 | `display.environment_fixtures` | `false` | `HALO_ENVIRONMENT_FIXTURES` | Fixture Shadows controls nearby baked fixtures and the flashlight beam. The menu writes both stored preferences. |
@@ -629,7 +630,7 @@ the setting for one start of the game. It has priority over the file.
 | `network.tunnel_port` | `0` | `HALO_NET_TUNNEL_PORT` | The UDP port for internet play. `0`: the game selects a port. Refer to "Internet play". |
 | `network.ipv6` | `true` | `HALO_NET_IPV6` | `true`: internet play also connects over IPv6 when the computer has a global IPv6 address. `false`: IPv4 only. Refer to "Internet play", "Connection". |
 | `network.allow_upnp` | `true` | `HALO_NET_ALLOW_UPNP` | `true`: internet play can ask the router to forward its port (UPnP). `false`: the game does not ask. Refer to "Internet play". |
-| `network.advertise_version` | `0` | `HALO_NET_ADVERTISE_VERSION` | When you host: the network version your game says it is of. `0`: this build's. Builds from before this setting join only a host of their own version: an older version this build plays with (`43`) lets that version's players join, and turns away those of this version. This build and later ones join either. On an MCC map the game says `44` at least. |
+| `network.advertise_version` | `0` | `HALO_NET_ADVERTISE_VERSION` | Advertise this build's version (`0` defaults to `45`). Choose `43` or `44` for older browsers that require a matching version. Version 45 players can join either. MCC maps require at least `44`. |
 | `network.public_lobby` | `true` | `HALO_NET_PUBLIC_LOBBY` | `true`: the server browser. Public games are listed, and Join Game > Server Browser shows them. `false`: no games are listed or shown. Refer to "Server browser". |
 | `network.host_public` | `true` | `HALO_NET_HOST_PUBLIC` | `true`: a new game of Create Game > Internet starts as PUBLIC. `false`: it starts as PRIVATE. LISTING in Server Setup changes it for each game. Refer to "Server browser". |
 | `network.coop_friendly_fire` | `"on"` | `HALO_NET_COOP_FRIENDLY_FIRE` | Whether the players of an online co-op game hurt each other: `"off"`, `"on"`, `"shields_only"` or `"explosives_only"`. FRIENDLY FIRE in co-op's Server Setup > Co-op Options writes its choice here. Their AI allies they hurt as `network.coop_ally_friendly_fire` says. |
@@ -734,6 +735,8 @@ the setting for one start of the game. It has priority over the file.
 | `server.coop_bsp_switch` | `"majority"` | `HALO_SERVER_COOP_BSP_SWITCH` | A co-op loading zone: `"majority"`, it switches the level's part once more than half of the living players who are not away stand in zones to it (the others are told how many more must cross); `"anyone"`, the first player in one. A mission script's switch is not held, except one back while players still stand in the volume a script switched it for (NETCODE.md). |
 | `server.coop_bsp_switch_cooldown_seconds` | `15` | `HALO_SERVER_COOP_BSP_SWITCH_COOLDOWN_SECONDS` | The seconds after a loading zone switched the level's part before another may (`0` to `300`). Each switch is told, logged and a `coop_bsp_switch` event. |
 | `server.vehicle_riding_override_gametype` | `false` | `HALO_SERVER_VEHICLE_RIDING_OVERRIDE_GAMETYPE` | `true`: turns the gametype's override off on a dedicated server, so multiplayer uses the base setting, `network.vehicle_riding`; a map's own choice still wins. Counts from the next map. Ignored by a listen host. |
+| `server.enemy_vehicle_entry` | `false` | `HALO_SERVER_ENEMY_VEHICLE_ENTRY` | Allow players to enter empty seats in vehicles occupied by opponents when the dedicated server overrides the gametype. |
+| `server.enemy_vehicle_entry_override_gametype` | `false` | `HALO_SERVER_ENEMY_VEHICLE_ENTRY_OVERRIDE_GAMETYPE` | Use `server.enemy_vehicle_entry` in place of the gametype's ENEMY VEHICLE ENTRY rule in multiplayer. From the next map, enabling it disconnects players without support and requires version 45 with this rule. |
 | `server.map_vote` | `false` | `HALO_SERVER_MAP_VOTE` | `true`: as the lobby opens after a game, the players vote for the next game among `server.map_vote_choices` entries of the rotation at random, on a screen of their lobby; the rotation goes on after the winner. |
 | `server.map_vote_choices` | `4` | `HALO_SERVER_MAP_VOTE_CHOICES` | The entries a map vote offers (`2` to `8`). |
 | `server.map_vote_seconds` | `20` | `HALO_SERVER_MAP_VOTE_SECONDS` | How long a map vote runs (`5` to `120`); it ends sooner once every player has voted. |
@@ -798,20 +801,20 @@ Steam is asked once a run, without signing in, so the name shows a moment
 after the map is shown, and not at all offline or in the web build (Steam
 does not answer a web page's requests).
 
-All map families use network version 44 (camera mode 32745). Version 43
-(Build 344) plays with 44, except on an MCC
-map: refer to "Versions" in `NETCODE.md` and `network.advertise_version`. MCC content identity, sharing
+All map families use network version 45 (camera mode 32745). Version 43
+(Build 344) and 44 can join compatible games. MCC maps require at least 44: refer to "Versions" in `NETCODE.md` and `network.advertise_version`. MCC content identity, sharing
 consent and load-progress checks remain separate from the existing Xbox/CE paths;
 see [the network agreement](NETCODE.md#opence-network-agreement).
 
 ## Updates
 
-The builds from GitHub Actions (refer to the main [README](../../README.md#download))
+The releases from GitHub Actions (refer to the main [README](../../README.md#getting-started))
 can update themselves. At start-up, the game asks GitHub for the latest
 release. The game does not wait for the answer. If the latest release is not
 newer, the game does nothing.
 
-If the latest release is newer, the game asks: "Do you want to update?"
+If the latest release is newer, the game shows the available and installed
+versions and asks whether to update. Older releases may show a build number.
 
 - Select "Yes" to update. The game downloads the release for this platform,
   replaces its files and starts the new version. The old files get the
@@ -1137,9 +1140,19 @@ cinematics (above the letterbox's bars) and while a level's scripts hide
 the HUD; in split screen, the one view a cinematic shows has the line any
 of its players types. The touch controls hide in a cinematic, so their D-pad Up opens
 nothing then; a keyboard's or a controller's does. A new
-game starts with no lines. A line has 63 characters at most, letters,
-numbers and punctuation but `|` only (ASCII; `|` becomes `?`). `debug.txt`
-gets every line.
+game starts with no lines. A line holds up to 63 bytes of UTF-8, or 21
+three-byte Chinese characters. The game leaves `|` and control characters
+out of typed text. `debug.txt` gets every line. Hosts send older players
+ASCII, using short emoticons for common emoji and a question mark for
+other non-ASCII characters. When the host only supports ASCII, the sender
+sees a notice and everyone gets the ASCII version. Commands starting with
+`!` must use ASCII on these hosts.
+
+In a game in progress the host announces when another player finishes
+loading or leaves, including after a disconnect. Players already present
+at the start of a round enter together without join notices. With chat
+hidden, joins are silent and departures use the usual HUD quit message.
+Important host notices, such as the message of the day, still appear in red.
 
 Streamer mode (refer to "Streamer mode") hides offensive words in the
 chat's lines and players' names as it does in all the text the game draws:

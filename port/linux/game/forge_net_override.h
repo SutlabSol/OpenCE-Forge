@@ -33,6 +33,7 @@ enum {
 #undef HALO_PORT_NETWORK_VERSION_OLDEST_MCC
 #undef HALO_PORT_NETWORK_VERSION_ADVERTISED
 #undef HALO_PORT_NETWORK_VERSION_PLAYS
+#undef HALO_PORT_JOIN_VERSION
 #define FORGE_NETWORK_VERSION 0x4636
 #define FORGE_GAME_KIND 0x46
 #define HALO_PORT_NETWORK_VERSION (forge_get_network_version())
@@ -46,6 +47,12 @@ enum {
 		? ((unsigned int)(theirs) == FORGE_NETWORK_VERSION) \
 		: ((unsigned int)(theirs) >= ((mcc) ? HALO_PORT_NETWORK_VERSION_OLDEST_MCC_STOCK : HALO_PORT_NETWORK_VERSION_OLDEST_STOCK) && \
 		   (unsigned int)(theirs) <= HALO_PORT_NETWORK_VERSION_STOCK))
+#define HALO_PORT_JOIN_VERSION(value) \
+	((((value) & ~HALO_PORT_JOIN_MASK) == HALO_PORT_NETWORK_VERSION_STOCK) \
+		? HALO_PORT_NETWORK_VERSION_STOCK \
+		: ((((value) & ~HALO_PORT_JOIN_ENEMY_ENTRY) == FORGE_NETWORK_VERSION) \
+			? FORGE_NETWORK_VERSION \
+			: (value)))
 #define game_modes_kind forge_game_modes_kind
 
 #endif /* FORGE_NET_OVERRIDE_H */

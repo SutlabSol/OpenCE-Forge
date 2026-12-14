@@ -110,5 +110,33 @@ int main(int argc, char **argv)
 		CHECK(forge_net_rate_limit_allow(&b, 20000u, FORGE_RATE_SAVE_REQ) == 0, "!FW cooldown blocks at 15s");
 		CHECK(forge_net_rate_limit_allow(&b, 36000u, FORGE_RATE_SAVE_REQ) == 1, "!FW allowed after 31s");
 	}
+	else CASE("v45_join_isolation")
+	{
+		s_test_forge_net_ver = FORGE_NETWORK_VERSION;
+		CHECK(HALO_PORT_JOIN_VERSION(0xC636u) == FORGE_NETWORK_VERSION,
+			"Forge v2.15.6 join version with v45 capability bits unwraps to 0x4636");
+		CHECK(HALO_PORT_NETWORK_VERSION_PLAYS(HALO_PORT_JOIN_VERSION(0xC636u), 0),
+			"Forge host accepts Forge v2.15.6 client with v45 feature bits");
+		CHECK(HALO_PORT_NETWORK_VERSION_PLAYS(HALO_PORT_JOIN_VERSION(0x4636u), 0),
+			"Forge host accepts bare 0x4636 Forge client");
+		CHECK(!HALO_PORT_NETWORK_VERSION_PLAYS(HALO_PORT_JOIN_VERSION(0xC02Du), 0),
+			"Forge host rejects stock v45+features client");
+		CHECK(!HALO_PORT_NETWORK_VERSION_PLAYS(45u, 0),
+			"Forge host rejects plain stock v45 client");
+
+		s_test_forge_net_ver = HALO_PORT_NETWORK_VERSION_STOCK;
+		CHECK(HALO_PORT_JOIN_VERSION(0xC02Du) == 45u,
+			"Stock host unwraps v45+features join version to 45");
+		CHECK(HALO_PORT_NETWORK_VERSION_PLAYS(HALO_PORT_JOIN_VERSION(0xC02Du), 0),
+			"Stock host accepts v45+features client");
+		CHECK(HALO_PORT_NETWORK_VERSION_PLAYS(44u, 1),
+			"Stock host accepts v44 MCC client");
+		CHECK(HALO_PORT_NETWORK_VERSION_PLAYS(43u, 0),
+			"Stock host accepts v43 client");
+		CHECK(!HALO_PORT_NETWORK_VERSION_PLAYS(HALO_PORT_JOIN_VERSION(0xC636u), 0),
+			"Stock host rejects Forge v2.15.6 client");
+		CHECK(!HALO_PORT_NETWORK_VERSION_PLAYS(0x4636u, 0),
+			"Stock host rejects bare Forge 0x4636 client");
+	}
 	return 0;
 }

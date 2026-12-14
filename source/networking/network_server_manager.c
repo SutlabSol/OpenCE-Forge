@@ -476,6 +476,7 @@ symbols in this file:
 #include "mcc_load_network.h" /* port: bounded MCC conversion progress */
 #include "mcc_share.h" /* port: port/linux/game/mcc_share.c */
 #include "network_link.h" /* port: port/linux/game/network_link.c */
+#include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "saved games/player_profile.h"
 #include "text/unicode.h"
 
@@ -485,13 +486,15 @@ symbols in this file:
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "server_director.h" /* port: port/linux/game/server_director.c */
 #include "bots.h" /* port: port/linux/game/bots.c */
+#include "mcc_cache.h" /* port: identify the map before publishing its title */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 
 /* port: internet play's Discord presence (port/linux/src/p2p.c), and the
 server browser's listing of a public game (p2p_lobby.c) */
+unsigned int network_version_advertised(int mcc);
 void p2p_set_game_player_counts(int count, int maximum);
 void p2p_set_game_listing(const char *name, const char *map, const char *gametype, int engine_type, int kind,
-	int open, int in_progress, int has_teams);
+	int open, int in_progress, int has_teams, unsigned int version);
 
 /* ---------- constants */
 
@@ -821,6 +824,8 @@ static struct network_player network_game_server_start_players[MAXIMUM_NETWORK_P
 a datagram is matched to without asking every connection for its address
 (network_game_server_get_client_machine_at_address) */
 static unsigned long network_game_server_client_machine_addresses[MAXIMUM_NETWORK_MACHINE_COUNT];
+/* port: negotiated on admission, cleared when the machine leaves */
+static word network_game_server_features[MAXIMUM_NETWORK_MACHINE_COUNT];
 
 /* port: the update number up to which a machine that has loaded (at the
 start, or joining the game in progress) gets the host's game update every
@@ -960,6 +965,27 @@ static void network_game_server_player_name_text(
 	for (index = 0; index < (long)NUMBEROF(player->name) && player->name[index] && index < size - 1; index++)
 		text[index] = player_name_character_ascii(player->name[index]);
 	text[index] = 0;
+}
+
+/* port: a machine's players can be on the roster while it is still loading.
+Only the host's live roster gives rise to a notice, never a client's copy. */
+void network_game_server_player_presence(
+	struct network_game *game,
+	struct network_player const *player,
+	boolean joined)
+{
+	struct network_game_server *server = global_network_game_server_get();
+	char name[NETWORK_GAME_SERVER_NAME_TEXT_SIZE];
+	char notice[64];
+
+	if (!server || game != &server->game || server->state != _network_game_server_state_ingame ||
+		network_game_is_splitscreen_local() || !VALID_INDEX((long)player->machine_index, MAXIMUM_NETWORK_MACHINE_COUNT) ||
+		!network_game_server_client_machine_is_loaded(server, &server->client_machines[(long)player->machine_index]))
+		return;
+
+	network_game_server_player_name_text(player, name, sizeof(name));
+	snprintf(notice, sizeof(notice), "%s %s the game", name, joined ? "joined" : "left");
+	network_chat_player_notice(notice, joined ? player->machine_index : NONE);
 }
 
 /* port: whether a player's name (in ASCII) begins with the text, in either
@@ -1301,6 +1327,19 @@ char const *network_game_server_machine_hardware_id(
 		network_game_server_hardware_ids[machine_index] : "";
 }
 
+/* port: optional features of a connected machine */
+void network_game_server_set_features(long index, word features)
+{
+	if (index >= 0 && index < MAXIMUM_NETWORK_MACHINE_COUNT)
+		network_game_server_features[index] = features & HALO_PORT_JOIN_MASK;
+}
+
+boolean network_game_server_supports(long index, word feature)
+{
+	return index >= 0 && index < MAXIMUM_NETWORK_MACHINE_COUNT &&
+		(network_game_server_features[index] & feature) != 0;
+}
+
 /* port: a joined client machine's IPv4 address (host byte order; 0 if
 none), for the distributed netcode's log of cheaters */
 unsigned long network_game_server_machine_address(
@@ -1404,6 +1443,7 @@ struct network_game_server *network_game_server_create(
 				server->client_machines[i].machine_index = NONE;
 				server->client_machines[i].flags = 0;
 				network_game_server_client_machine_addresses[i] = 0;
+				network_game_server_features[i] = 0;
 				network_game_invalidate_machine(&server->game, i);
 			}
 
@@ -1601,6 +1641,49 @@ static void listing_text(char *text, int size, wchar_t const *wide, int length)
 	text[index] = 0;
 }
 
+/* port: use the next gametype in the lobby and the actual round settings
+while loading or playing, even if the server override has since changed. */
+boolean network_game_server_requires_enemy_entry(
+	struct network_game_server *server)
+{
+	if (network_game_server_get_state(server, NULL) == _network_game_server_state_pregame &&
+		!network_game_server_game_is_loading(server))
+		return network_game_port_enemy_vehicle_entry_enabled(&server->game);
+	return TEST_FLAG(server->game.cooperative_flags, _network_game_enemy_vehicle_entry_bit);
+}
+
+/* port: a gametype change can make a previously compatible lobby mixed.
+Remove unsupported connections before building the first settings packet. */
+static void network_game_server_check_enemy_entry(
+	struct network_game_server *server)
+{
+	long index;
+
+	if (!TEST_FLAG(server->game.cooperative_flags, _network_game_enemy_vehicle_entry_bit))
+		return;
+	for (index = 0; index < MAXIMUM_NETWORK_MACHINE_COUNT; index++)
+	{
+		struct network_game_server_client_machine *machine = &server->client_machines[index];
+
+		if (machine->connection && network_game_server_client_machine_is_joined_to_game(server, machine) &&
+			!network_game_server_client_machine_is_local(server, machine) &&
+			!network_game_server_supports(machine->machine_index, HALO_PORT_JOIN_ENEMY_ENTRY))
+			network_game_server_refuse_late_joiner(server, machine, _rejection_code_version_too_old);
+	}
+}
+
+/* port: use the level path for both system link and internet discovery. */
+unsigned int network_game_server_advertised_version(
+	struct network_game_server *server)
+{
+	/* port: advertise Forge's isolated protocol version while hosting Forge */
+	if ((unsigned int)HALO_PORT_NETWORK_VERSION == FORGE_NETWORK_VERSION)
+		return FORGE_NETWORK_VERSION;
+	if (network_game_server_requires_enemy_entry(server))
+		return HALO_PORT_NETWORK_VERSION;
+	return network_version_advertised(mcc_level_name(server->game.map.name));
+}
+
 /* port: the server browser's listing of the game (shown only if hosted
 for the internet and public: p2p_lobby.c), as its advertisement has it
 (network_server_message_handler.c) */
@@ -1641,7 +1724,7 @@ static void network_game_server_list(
 	/* port: (and its OpenCE gametype's kind: port/linux/game/game_modes.c) */
 	p2p_set_game_listing(name, map_label, gametype, game->variant.game_engine_index,
 		game_modes_kind(&game->variant, &game->variant_options), open, in_progress,
-		game->variant.universal_variant.teams);
+		game->variant.universal_variant.teams, network_game_server_advertised_version(server));
 }
 
 /* port: the bots (port/linux/game/bots.c, the settings' bots.count and
@@ -2035,6 +2118,9 @@ boolean network_game_server_start_network_game(
 
 		/* port: the riding decision for this game, made as it starts and sent with its settings (network_coop.c) */
 		network_game_port_vehicle_riding_start(&server->game);
+		/* port: settle enemy vehicle entry before sending the round's settings */
+		network_game_port_enemy_vehicle_entry_start(&server->game);
+		network_game_server_check_enemy_entry(server);
 		/* the settings record goes out in pieces */
 		/* port: once the settings are out, the start is sent once: a machine
 		that missed it (its connection failed, and is closed) is dropped, and
@@ -2819,6 +2905,8 @@ boolean network_game_server_add_player_to_game(
 		success = network_game_add_player(&server->game, player);
 		if (success == TRUE)
 		{
+			/* port: an extra player on a machine already playing */
+			network_game_server_player_presence(&server->game, player, TRUE);
 			network_event(
 				"server added player from machine #%d at controller index #%d to the game",
 				player->machine_index,
@@ -3082,7 +3170,7 @@ static void network_game_server_refuse_late_joiner(
 	struct message_server_machine_rejected rejection = { reason };
 	struct network_message *message;
 
-	network_event("refusing machine #%d: no player of it can join the game", machine->machine_index);
+	network_event("refusing machine #%d: reason %d", machine->machine_index, reason);
 	message = create_network_game_message(_message_server_machine_rejected, &rejection, sizeof(rejection));
 	if (message)
 		network_game_server_send_message_to_client_machine(server, machine, message);
@@ -3386,6 +3474,9 @@ void network_game_server_late_joiner_loaded(
 	struct network_game_server *server,
 	struct network_game_server_client_machine *machine)
 {
+	/* port: announce the machine's players only on its first load completion */
+	boolean first_load = !network_game_server_client_machine_is_loaded(server, machine);
+
 	if (server->state == _network_game_server_state_ingame &&
 		!TEST_FLAG(machine->flags, _network_client_machine_started_late_bit))
 	{
@@ -3436,7 +3527,12 @@ void network_game_server_late_joiner_loaded(
 			struct network_player message_packet;
 			void *message;
 
-			if (!network_player_is_valid(player) || network_game_server_player_among(player, started, count))
+			if (!network_player_is_valid(player))
+				continue;
+			/* port: this machine's own players joined when its load completed */
+			if (first_load && player->machine_index == machine->machine_index)
+				network_game_server_player_presence(&server->game, player, TRUE);
+			if (network_game_server_player_among(player, started, count))
 				continue;
 			message_packet = *player;
 			message = create_network_game_message(_message_server_add_player_ingame, &message_packet,
@@ -4115,6 +4211,7 @@ boolean network_game_server_remove_client_machine_from_game(
 			server->client_machines[i].machine_index = NONE;
 			server->client_machines[i].flags = 0;
 			network_game_server_client_machine_addresses[i] = 0;
+			network_game_server_features[i] = 0;
 			success = TRUE;
 			break;
 		}
@@ -5025,9 +5122,13 @@ static boolean network_game_server_setup_game_from_playlist(
 		network_game_generate_local_machine_name(machine_name);
 		ustrncpy(server->game.name, machine_name, NETWORK_GAME_NAME_LENGTH - 1);
 		server->game.name[NETWORK_GAME_NAME_LENGTH - 1] = L'\0';
-		/* port: by its own name, and its version (port/linux/game/map_share.c) */
-		map_share_level_name_choose(server->game.map.name, sizeof(server->game.map.name));
-		server->game.map.version = (long)cache_files_map_version(server->game.map.name);
+		/* port: a CE restart already has the selected version. Looking up
+		the advertised name again can select a different file with that name. */
+		if (!pc_menu_restart_game_pending(server))
+		{
+			map_share_level_name_choose(server->game.map.name, sizeof(server->game.map.name));
+			server->game.map.version = (long)cache_files_map_version(server->game.map.name);
+		}
 		server->game.minimum_players = 2;
 		server->game.maximum_players = MAXIMUM_NETWORK_PLAYER_COUNT;
 		network_game_server_port_settings_apply(server);
